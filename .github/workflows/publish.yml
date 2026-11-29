@@ -30,10 +30,10 @@ jobs:
             echo "$name $version is already on crates.io"; exit 0
           fi
           for attempt in $(seq 1 20); do
-            if cargo publish 2>&1 | tee publish.log; then exit 0; fi
+            if cargo publish 2>&1 | tee "$RUNNER_TEMP/publish.log"; then exit 0; fi
             # Retry only while a dependency published moments ago is not indexed yet; anything
             # else (an unverified email, a bad token, a manifest error) will not fix itself.
-            if ! grep -qE "no matching package named|failed to select a version for the requirement" publish.log; then
+            if ! grep -qE "no matching package named|failed to select a version for the requirement" "$RUNNER_TEMP/publish.log"; then
               echo "::error::cargo publish failed for a reason retrying will not fix (see above)"
               exit 1
             fi
