@@ -7,7 +7,7 @@ change history. An `EntryStore` on [redb](https://github.com/cberner/redb): an a
 
 ```toml
 [dependencies]
-talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.2.0" }
+talaan-store-redb = "0.3.0"
 ```
 
 License: Apache-2.0
