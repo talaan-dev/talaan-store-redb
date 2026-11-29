@@ -122,6 +122,89 @@ impl RedbStore {
         Ok(store)
     }
 
+    /// Sequence number below which history was removed by `compact`, 0 if never compacted.
+    pub fn compacted_before(&self) -> Result<u64, StoreError> {
+        let tx = self.db.begin_read().map_err(err)?;
+        let meta = tx.open_table(META).map_err(err)?;
+        Ok(meta
+            .get("compacted_before")
+            .map_err(err)?
+            .and_then(|v| v.value().parse().ok())
+            .unwrap_or(0))
+    }
+
+    fn check_not_compacted(&self, seq: u64) -> Result<(), StoreError> {
+        let before = self.compacted_before()?;
+        // The present is always whole: every live entry keeps its newest event.
+        if seq < before && seq < self.head()? {
+            return Err(StoreError(format!(
+                "compacted: history before seq {before} was removed by `talaan compact`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove history before `before`: every event older than it goes, except each DN's newest
+    /// event (the full state of a live entry, or the delete or move that ended it). The current
+    /// directory and every state from `before` on stay exactly as they were, and a replica that
+    /// stopped anywhere earlier still catches up to the same directory. Returns events removed.
+    pub fn compact(&self, before: u64) -> Result<u64, StoreError> {
+        let tx = self.db.begin_write().map_err(err)?;
+        let mut removed = 0;
+        {
+            let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+            let mut events = tx.open_table(EVENTS).map_err(err)?;
+            let mut doomed = Vec::new();
+            for r in events.range(..before).map_err(err)? {
+                let (k, v) = r.map_err(err)?;
+                let ev: DirectoryEvent = decode(v.value())?;
+                let newest = |dn: &str| -> Result<Option<u64>, StoreError> {
+                    let prefix = format!("{dn}\0");
+                    Ok(dn_events
+                        .range(prefix.as_str()..prefix_end(&prefix).as_str())
+                        .map_err(err)?
+                        .next_back()
+                        .transpose()
+                        .map_err(err)?
+                        .and_then(|(key, _)| {
+                            key.value()
+                                .rsplit_once('\0')
+                                .and_then(|(_, s)| s.parse::<u64>().ok())
+                        }))
+                };
+                // Keep each DN's last word, deletes and moves-away included: a replica that was
+                // behind still holds older entries and must learn they are gone.
+                let last_word = newest(&ev.dn)? == Some(k.value())
+                    || match &ev.from {
+                        Some(from) => newest(from)? == Some(k.value()),
+                        None => false,
+                    };
+                if !last_word {
+                    doomed.push(k.value());
+                }
+            }
+            drop(dn_events);
+            for seq in doomed {
+                events.remove(seq).map_err(err)?;
+                removed += 1;
+            }
+        }
+        self.rebuild(&tx)?;
+        let prev = {
+            let meta = tx.open_table(META).map_err(err)?;
+            meta.get("compacted_before")
+                .map_err(err)?
+                .and_then(|v| v.value().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        tx.open_table(META)
+            .map_err(err)?
+            .insert("compacted_before", before.max(prev).to_string().as_str())
+            .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(removed)
+    }
+
     /// Recreate `tree`, `index` and `dn_events` from `entries` and `events`.
     fn rebuild(&self, tx: &WriteTransaction) -> Result<(), StoreError> {
         tx.delete_table(TREE).map_err(err)?;
@@ -526,12 +609,23 @@ impl EntryStore for RedbStore {
                 .map_err(err)?
                 .map(|(k, _)| k.value())
                 .unwrap_or(0);
-            if ev.seq != last + 1 {
+            // Strictly increasing; gaps are allowed because a compacted log has them.
+            if ev.seq <= last {
                 return Err(StoreError(format!(
-                    "log is not contiguous: expected seq {}, got {}",
-                    last + 1,
+                    "log out of order: have seq {last}, got {}",
                     ev.seq
                 )));
+            }
+            // A gap means the source was compacted: this copy cannot answer for that past either.
+            if ev.seq > last + 1 {
+                let mut meta = tx.open_table(META).map_err(err)?;
+                let prev = meta
+                    .get("compacted_before")
+                    .map_err(err)?
+                    .and_then(|v| v.value().parse::<u64>().ok())
+                    .unwrap_or(0);
+                meta.insert("compacted_before", ev.seq.max(prev).to_string().as_str())
+                    .map_err(err)?;
             }
             events
                 .insert(ev.seq, serde_json::to_vec(ev).map_err(err)?.as_slice())
@@ -590,6 +684,7 @@ impl EntryStore for RedbStore {
         scope: Scope,
         filter: &Filter,
     ) -> Result<Vec<Entry>, StoreError> {
+        self.check_not_compacted(seq)?;
         let tx = self.db.begin_read().map_err(err)?;
         let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
         let events = tx.open_table(EVENTS).map_err(err)?;
@@ -620,6 +715,7 @@ impl EntryStore for RedbStore {
     }
 
     fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError> {
+        self.check_not_compacted(seq)?;
         // For each DN, its last event at or before `seq` decides whether and how it existed.
         let tx = self.db.begin_read().map_err(err)?;
         let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
@@ -744,7 +840,9 @@ mod tests {
         // Restore into a fresh store keeps everything, and refuses gaps.
         let s2 = RedbStore::open(&dir.path().join("r.redb")).unwrap();
         let all = s.events_after(0, 100).unwrap();
-        assert!(s2.import(&all[1]).is_err());
+        s2.import(&all[0]).unwrap();
+        assert!(s2.import(&all[0]).is_err(), "the same seq twice is refused");
+        let s2 = RedbStore::open(&dir.path().join("r2.redb")).unwrap();
         for ev in &all[..3] {
             s2.import(ev).unwrap();
         }
@@ -858,6 +956,83 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn compaction_keeps_the_present_and_refuses_the_removed_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("c.redb")).unwrap();
+        s.commit(pending("dc=x", EventKind::Added, 1, Some("root")))
+            .unwrap(); // 1
+        s.commit(pending("uid=a,dc=x", EventKind::Added, 2, Some("a1")))
+            .unwrap(); // 2
+        s.commit(pending("uid=a,dc=x", EventKind::Modified, 3, Some("a2")))
+            .unwrap(); // 3
+        s.commit(pending("uid=b,dc=x", EventKind::Added, 4, Some("b")))
+            .unwrap(); // 4
+        s.commit(pending("uid=b,dc=x", EventKind::Deleted, 5, None))
+            .unwrap(); // 5
+        s.commit(pending("uid=a,dc=x", EventKind::Modified, 6, Some("a3")))
+            .unwrap(); // 6
+        let mut moved = pending("uid=c,dc=x", EventKind::Renamed, 7, Some("c1"));
+        moved.from = Some("uid=a,dc=x".into());
+        s.commit(moved).unwrap(); // 7: a moves to c
+        s.commit(pending("uid=c,dc=x", EventKind::Modified, 8, Some("c2")))
+            .unwrap(); // 8
+        // A replica that copied up to 6 and then fell behind.
+        let behind = RedbStore::open(&dir.path().join("behind.redb")).unwrap();
+        for ev in s.events_after(0, 6).unwrap() {
+            behind.import(&ev).unwrap();
+        }
+        let before_all: Vec<Entry> = s.all().unwrap();
+        let removed = s.compact(9).unwrap();
+        // Kept: 1 (dc=x's only event), 5 (b's delete), 7 (a's last word: moved away), 8.
+        assert_eq!(removed, 4);
+        assert_eq!(s.all().unwrap(), before_all, "the present is unchanged");
+        assert_eq!(
+            s.events_after(0, 10)
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 7, 8]
+        );
+        assert!(
+            replay_check(&s, 8).unwrap(),
+            "replaying the compacted log gives the present"
+        );
+        assert!(s.entries_at(3).unwrap_err().0.starts_with("compacted:"));
+        assert!(
+            s.candidates_at(
+                8,
+                "dc=x",
+                Scope::Sub,
+                &Filter::Equal("mail".into(), "c2".into())
+            )
+            .unwrap()
+            .len()
+                == 1
+        );
+        // A compacted log can be restored or replicated: gaps are fine, order is not.
+        let s2 = RedbStore::open(&dir.path().join("c2.redb")).unwrap();
+        for ev in s.events_after(0, 10).unwrap() {
+            s2.import(&ev).unwrap();
+        }
+        assert!(
+            s2.import(&s.events_after(0, 1).unwrap()[0]).is_err(),
+            "no going back"
+        );
+        assert_eq!(s2.all().unwrap(), before_all);
+        assert!(
+            s2.entries_at(3).unwrap_err().0.starts_with("compacted:"),
+            "the copy refuses the past it never received"
+        );
+        // The behind replica catches up across the compacted range and ends up identical:
+        // it learns that b was deleted and a moved, though their other events are gone.
+        for ev in s.events_after(behind.head().unwrap(), 10).unwrap() {
+            behind.import(&ev).unwrap();
+        }
+        assert_eq!(behind.all().unwrap(), before_all);
     }
 
     #[test]

@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+- `candidates_at`: time-travel searches use the historical index (`hindex`), including `memberOf` as it was.
+- `compact(before)` removes old history and keeps each DN's newest event: a live entry's full state, or the
+  delete or move that ended it. `compacted_before()`; time travel to the removed past fails with `compacted:`
+  (the present is always answered).
+- `import` accepts a strictly increasing log with gaps (a compacted source), and records a gap as compacted, so a
+  copy refuses the past it never received instead of answering from part of it.
+
+### Fixed (found before release)
+- A replica that was behind when its primary was compacted could keep entries whose delete had been removed.
+  Deletes and moves are now kept as the DN's last word, and a test catches a behind replica up across the
+  compacted range.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes
