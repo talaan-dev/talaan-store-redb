@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
 - `import` accepts a strictly increasing log with gaps (a compacted source), and records a gap as compacted, so a
   copy refuses the past it never received instead of answering from part of it.
 
+### Changed
+- rust-version 1.90; publishing retries only while a dependency is not indexed yet.
+
 ### Fixed (found before release)
 - A replica that was behind when its primary was compacted could keep entries whose delete had been removed.
   Deletes and moves are now kept as the DN's last word, and a test catches a behind replica up across the
