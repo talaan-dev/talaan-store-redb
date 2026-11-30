@@ -11,21 +11,26 @@ permissions:
 jobs:
   crates-io:
     runs-on: ubuntu-latest
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    # Only from a v* tag, also when started by hand (workflow_dispatch from a branch publishes nothing).
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Only whether the token is set reaches the other steps, never the token itself (Patrick LOW-32).
+      - id: tok
+        run: echo "has=${{ secrets.CARGO_REGISTRY_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
       - name: No token, nothing to do
-        if: env.CARGO_REGISTRY_TOKEN == ''
+        if: steps.tok.outputs.has != 'true'
         run: echo "::notice::CARGO_REGISTRY_TOKEN is not set; skipping crates.io"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
-        if: env.CARGO_REGISTRY_TOKEN != ''
+        if: steps.tok.outputs.has == 'true'
         with:
           toolchain: stable
       - name: Publish (waits while dependencies appear on crates.io)
-        if: env.CARGO_REGISTRY_TOKEN != ''
+        if: steps.tok.outputs.has == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
           name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
