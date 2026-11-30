@@ -3,7 +3,7 @@
 name: lazy-carl
 on:
   pull_request:
-    # Not on every push (each review costs up to 25 turns): ask again with "@lazy-carl review".
+    # Not on every push (each review costs up to 25 turns): ask again with "@lazy-carl-bot review".
     types: [opened, ready_for_review, reopened]
   issues:
     types: [opened]
@@ -15,5 +15,7 @@ permissions:
   issues: write
 jobs:
   lazy-carl:
+    # Dependabot runs get no Actions secrets, so the review could only fail.
+    if: github.actor != 'dependabot[bot]'
     uses: talaan-dev/lazy-carl/.github/workflows/review.yml@v1
     secrets: inherit
