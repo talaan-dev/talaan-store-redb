@@ -6,4 +6,7 @@ all-features = true
 version = 2
 # An exception needs a reason and a plan, e.g.
 #   { id = "RUSTSEC-0000-0000", reason = "unmaintained, no fix; replaced in 0.x (issue #n)" },
-ignore = []
+ignore = [
+  # humantime: unmaintained, not vulnerable.
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained, not vulnerable; only via talaan-core; goes away with talaan-core 0.6.0 (jiff, Kyle LOW-21)" },
+]
