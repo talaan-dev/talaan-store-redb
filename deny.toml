@@ -1,0 +1,9 @@
+# cargo-deny (CI job "audit"). Only advisories are checked for now; licenses/bans may follow.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# An exception needs a reason and a plan, e.g.
+#   { id = "RUSTSEC-0000-0000", reason = "unmaintained, no fix; replaced in 0.x (issue #n)" },
+ignore = []
