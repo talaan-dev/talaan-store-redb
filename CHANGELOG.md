@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `first_seq()` (talaan-core's `EntryStore` port, next 0.4.x): after `talaan compact`, the oldest position the
+  directory can be read as of is the compaction point, not the oldest kept event (each entry's last event is kept).
+  For the web UI's time scrubber (`Directory::timeline`).
+
 ## [0.4.0] - 2026-11-30
 
 ### Changed
