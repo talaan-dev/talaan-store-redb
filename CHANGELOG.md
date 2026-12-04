@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
 ### Added
 - `compacted_before()` and `raise_compacted_before(seq)` (talaan-core 0.4.18's `EntryStore`): a primary reports
   where compaction cut its history, and a replica records it, so its own store refuses time travel below that point
