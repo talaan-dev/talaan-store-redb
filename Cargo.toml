@@ -1,7 +1,7 @@
 [package]
 name = "talaan-store-redb"
 description = "Event-sourced Talaan store on redb"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
