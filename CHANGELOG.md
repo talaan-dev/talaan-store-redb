@@ -9,9 +9,10 @@ All notable changes to this project are documented here. The format follows
 ## [0.4.3] - 2026-12-04
 
 ### Added
-- `import_batch` (talaan-core 0.4.19's `EntryStore`) in one write transaction: a batch is stored whole or not at
-  all, including the compaction boundary a gap in it raises, so a replica or a Raft snapshot install that fails
-  midway leaves the store as it was.
+- `import_batch` (talaan-core 0.4.19's `EntryStore`) stores a batch of events in one write transaction: the
+  batch is stored whole or not at all, including any compaction boundary that a gap in its sequence numbers
+  sets. This release only provides the method: Raft snapshot install and replica sync still import one event at
+  a time until their own later releases switch to it, so 0.4.3 alone doesn't make them safe to interrupt.
 
 ### Changed
 - talaan-core 0.4.19 (was 0.4.18).
