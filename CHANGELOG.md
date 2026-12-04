@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `compact(before)` is incremental: it scans only the events since the previous compaction (plus the last word
+  before it of each DN they touch) and deletes only the removed rows. It no longer rebuilds every table, so the
+  present state is not rewritten. It stays one write transaction, with the same answers from `before` on.
+- `compact(before)` with `before` at or below the recorded `compacted_before` changes nothing and returns 0, so a
+  retry is safe.
+- `compact(before)` with `before` above head + 1 is clamped to head + 1. Before, the boundary could be set past the
+  log, and events appended later below it were refused.
+
 ## [0.4.3] - 2026-12-04
 
 ### Added
