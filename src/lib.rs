@@ -133,6 +133,41 @@ impl RedbStore {
             .unwrap_or(0))
     }
 
+    /// Append one imported event inside `tx` (see `import`): strictly after the last one, a gap
+    /// recorded as a compaction boundary.
+    fn import_in(&self, tx: &WriteTransaction, ev: &DirectoryEvent) -> Result<(), StoreError> {
+        {
+            let mut events = tx.open_table(EVENTS).map_err(err)?;
+            let last = events
+                .last()
+                .map_err(err)?
+                .map(|(k, _)| k.value())
+                .unwrap_or(0);
+            // Strictly increasing; gaps are allowed because a compacted log has them.
+            if ev.seq <= last {
+                return Err(StoreError(format!(
+                    "log out of order: have seq {last}, got {}",
+                    ev.seq
+                )));
+            }
+            // A gap means the source was compacted: this copy cannot answer for that past either.
+            if ev.seq > last + 1 {
+                let mut meta = tx.open_table(META).map_err(err)?;
+                let prev = meta
+                    .get("compacted_before")
+                    .map_err(err)?
+                    .and_then(|v| v.value().parse::<u64>().ok())
+                    .unwrap_or(0);
+                meta.insert("compacted_before", ev.seq.max(prev).to_string().as_str())
+                    .map_err(err)?;
+            }
+            events
+                .insert(ev.seq, serde_json::to_vec(ev).map_err(err)?.as_slice())
+                .map_err(err)?;
+        }
+        self.apply(tx, ev)
+    }
+
     fn check_not_compacted(&self, seq: u64) -> Result<(), StoreError> {
         let before = self.compacted_before()?;
         // The present is always whole: every live entry keeps its newest event.
@@ -604,36 +639,17 @@ impl EntryStore for RedbStore {
 
     fn import(&self, ev: &DirectoryEvent) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(err)?;
-        {
-            let mut events = tx.open_table(EVENTS).map_err(err)?;
-            let last = events
-                .last()
-                .map_err(err)?
-                .map(|(k, _)| k.value())
-                .unwrap_or(0);
-            // Strictly increasing; gaps are allowed because a compacted log has them.
-            if ev.seq <= last {
-                return Err(StoreError(format!(
-                    "log out of order: have seq {last}, got {}",
-                    ev.seq
-                )));
-            }
-            // A gap means the source was compacted: this copy cannot answer for that past either.
-            if ev.seq > last + 1 {
-                let mut meta = tx.open_table(META).map_err(err)?;
-                let prev = meta
-                    .get("compacted_before")
-                    .map_err(err)?
-                    .and_then(|v| v.value().parse::<u64>().ok())
-                    .unwrap_or(0);
-                meta.insert("compacted_before", ev.seq.max(prev).to_string().as_str())
-                    .map_err(err)?;
-            }
-            events
-                .insert(ev.seq, serde_json::to_vec(ev).map_err(err)?.as_slice())
-                .map_err(err)?;
+        self.import_in(&tx, ev)?;
+        tx.commit().map_err(err)
+    }
+
+    /// One write transaction for the whole batch: committed only if every event imports, so
+    /// after an error none of them is in the store.
+    fn import_batch(&self, evs: &[DirectoryEvent]) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(err)?;
+        for ev in evs {
+            self.import_in(&tx, ev)?;
         }
-        self.apply(&tx, ev)?;
         tx.commit().map_err(err)
     }
 
@@ -825,6 +841,7 @@ pub fn replay_check(store: &RedbStore, seq: u64) -> Result<bool, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use talaan_core::EventKind;
 
     fn pending(dn: &str, kind: EventKind, at: u64, mail: Option<&str>) -> PendingEvent {
@@ -924,6 +941,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A batch is one transaction: when its last event fails (a seq already in the batch), the
+    /// earlier ones aren't stored either, nor the compaction boundary a gap in it raised.
+    #[test]
+    fn a_failed_import_batch_stores_none_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        for i in 0..3u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("a@x"),
+            ))
+            .unwrap();
+        }
+        let all = s.events_after(0, 10).unwrap();
+        let s2 = Arc::new(RedbStore::open(&dir.path().join("b.redb")).unwrap());
+        // 1, then 3 (a gap: raises the boundary), then 3 again: refused.
+        let bad = vec![all[0].clone(), all[2].clone(), all[2].clone()];
+        assert!(batch(&s2, bad).is_err());
+        assert_eq!(s2.head().unwrap(), 0, "nothing stored");
+        assert_eq!(s2.get("uid=u0,dc=x").unwrap(), None);
+        assert!(s2.history("uid=u0,dc=x").unwrap().is_empty());
+        assert_eq!(s2.compacted_before().unwrap(), 0, "boundary not raised");
+        // The whole log in one batch goes in, also when retried after a failed one.
+        batch(&s2, all.clone()).unwrap();
+        assert_eq!(s2.head().unwrap(), 3);
+        assert!(s2.get("uid=u2,dc=x").unwrap().is_some());
+    }
+
+    /// import_batch on another thread, failing (not hanging) if it blocks: a nested write
+    /// transaction inside the batch's would wait forever in redb.
+    fn batch(s: &Arc<RedbStore>, evs: Vec<DirectoryEvent>) -> Result<(), StoreError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Arc::clone(s);
+        std::thread::spawn(move || tx.send(s.import_batch(&evs)));
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("import_batch hung: a write transaction nested in the batch's?")
+    }
+
+    /// Empty batches, a batch after stored events, a gap at the first event, and two gaps in one
+    /// batch (the boundary is the last gap).
+    #[test]
+    fn import_batch_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        for i in 0..5u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                None,
+            ))
+            .unwrap();
+        }
+        let all = s.events_after(0, 10).unwrap();
+
+        let a = Arc::new(RedbStore::open(&dir.path().join("a.redb")).unwrap());
+        batch(&a, vec![]).unwrap();
+        assert_eq!(a.head().unwrap(), 0, "an empty batch is a no-op");
+        a.import(&all[0]).unwrap();
+        batch(&a, all[1..].to_vec()).unwrap();
+        assert_eq!(a.head().unwrap(), 5, "a batch continues the stored log");
+        assert_eq!(a.compacted_before().unwrap(), 0, "no gap, no boundary");
+
+        let b = Arc::new(RedbStore::open(&dir.path().join("b.redb")).unwrap());
+        batch(&b, all[1..].to_vec()).unwrap();
+        assert_eq!(b.compacted_before().unwrap(), 2, "a gap at the first event");
+
+        let c = Arc::new(RedbStore::open(&dir.path().join("c.redb")).unwrap());
+        batch(&c, vec![all[0].clone(), all[2].clone(), all[4].clone()]).unwrap();
+        assert_eq!(
+            c.compacted_before().unwrap(),
+            5,
+            "the boundary is the last gap"
+        );
     }
 
     /// A replica records its primary's compaction boundary: from then on its own store refuses
