@@ -76,6 +76,27 @@ fn dn_event_key(dn: &str, seq: u64) -> String {
     format!("{dn}\0{seq:020}")
 }
 
+/// The last sequence number in `events`, 0 when the log is empty.
+fn head_of(events: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64, StoreError> {
+    Ok(events
+        .last()
+        .map_err(err)?
+        .map(|(k, _)| k.value())
+        .unwrap_or(0))
+}
+
+/// A numeric META entry, 0 when absent.
+fn meta_u64(
+    meta: &impl ReadableTable<&'static str, &'static str>,
+    key: &str,
+) -> Result<u64, StoreError> {
+    Ok(meta
+        .get(key)
+        .map_err(err)?
+        .and_then(|v| v.value().parse().ok())
+        .unwrap_or(0))
+}
+
 /// Keys in `[prefix, prefix + U+10FFFF)`: everything starting with `prefix`.
 fn prefix_end(prefix: &str) -> String {
     format!("{prefix}\u{10FFFF}")
@@ -187,31 +208,29 @@ impl RedbStore {
     /// Incremental: only the events since the previous compaction are scanned, plus the last
     /// word before it of each DN they touch; only the doomed rows are deleted, and the present
     /// (`entries`, `tree`, `index`) is untouched. `before` above head + 1 is clamped to head + 1.
-    /// `before` at or below the recorded boundary changes nothing and returns 0.
+    /// `before` at or below the point compaction has scanned to changes nothing and returns 0. A
+    /// boundary raised by `raise_compacted_before` does not count: events below it were never checked.
     pub fn compact(&self, before: u64) -> Result<u64, StoreError> {
+        // A no-op needs no write transaction; the check is repeated under the write lock below.
+        {
+            let tx = self.db.begin_read().map_err(err)?;
+            let head = head_of(&tx.open_table(EVENTS).map_err(err)?)?;
+            let scanned = meta_u64(&tx.open_table(META).map_err(err)?, "compacted_scanned")?;
+            if before.min(head + 1) <= scanned {
+                return Ok(0);
+            }
+        }
         let tx = self.db.begin_write().map_err(err)?;
         let (before, prev, scanned) = {
-            let events = tx.open_table(EVENTS).map_err(err)?;
-            let head = events
-                .last()
-                .map_err(err)?
-                .map(|(k, _)| k.value())
-                .unwrap_or(0);
+            let head = head_of(&tx.open_table(EVENTS).map_err(err)?)?;
             let meta = tx.open_table(META).map_err(err)?;
-            let num = |key: &str| -> Result<u64, StoreError> {
-                Ok(meta
-                    .get(key)
-                    .map_err(err)?
-                    .and_then(|v| v.value().parse().ok())
-                    .unwrap_or(0))
-            };
             (
                 before.min(head + 1),
-                num("compacted_before")?,
-                num("compacted_scanned")?,
+                meta_u64(&meta, "compacted_before")?,
+                meta_u64(&meta, "compacted_scanned")?,
             )
         };
-        if before <= prev {
+        if before <= scanned {
             return Ok(0);
         }
         let mut doomed = Vec::new();
@@ -293,7 +312,7 @@ impl RedbStore {
         }
         {
             let mut meta = tx.open_table(META).map_err(err)?;
-            meta.insert("compacted_before", before.to_string().as_str())
+            meta.insert("compacted_before", before.max(prev).to_string().as_str())
                 .map_err(err)?;
             meta.insert("compacted_scanned", before.to_string().as_str())
                 .map_err(err)?;
@@ -1460,8 +1479,19 @@ mod tests {
                 .map_err(err)?
                 .insert("compacted_before", before.max(prev).to_string().as_str())
                 .map_err(err)?;
+            tx.open_table(META)
+                .map_err(err)?
+                .insert("compacted_scanned", before.to_string().as_str())
+                .map_err(err)?;
             tx.commit().map_err(err)?;
             Ok(removed)
+        }
+    }
+
+    impl RedbStore {
+        fn compacted_scanned(&self) -> u64 {
+            let tx = self.db.begin_read().unwrap();
+            meta_u64(&tx.open_table(META).unwrap(), "compacted_scanned").unwrap()
         }
     }
 
@@ -1572,6 +1602,11 @@ mod tests {
     fn assert_same(what: &str, a: &RedbStore, b: &RedbStore, before: u64) {
         assert_eq!(dump(a), dump(b), "{what}: derived rows differ");
         assert_eq!(
+            a.compacted_scanned(),
+            b.compacted_scanned(),
+            "{what}: scan point"
+        );
+        assert_eq!(
             a.compacted_before().unwrap(),
             b.compacted_before().unwrap(),
             "{what}"
@@ -1637,6 +1672,8 @@ mod tests {
                 assert_eq!(removed, removed_ref, "{what}: events removed");
                 assert_same(&what, &reference, &incremental, before);
 
+                // The chunked runs are what reach the `older` loop of `compact`: the window's DNs
+                // have last words below c1, which the second chunk must re-check.
                 if before >= 3 {
                     let c1 = 1 + rng.pick(before - 2);
                     let c2 = c1 + 1 + rng.pick(before - 1 - c1);
@@ -1716,6 +1753,33 @@ mod tests {
         reference.compact_reference(10).unwrap();
         incremental.compact(10).unwrap();
         assert_same("after compact(10)", &reference, &incremental, 10);
+    }
+
+    /// A cut at or below a raised boundary still compacts: the boundary is only a promise about
+    /// what is refused, not about what was scanned.
+    #[test]
+    fn a_cut_below_a_raised_boundary_still_compacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(23, 40);
+        let reference = store_with(&dir, "below-r.redb", &evs);
+        let incremental = store_with(&dir, "below-i.redb", &evs);
+        for s in [&reference, &incremental] {
+            s.raise_compacted_before(8).unwrap();
+        }
+        let removed = incremental.compact(5).unwrap();
+        assert_eq!(
+            removed,
+            reference.compact_reference(5).unwrap(),
+            "events removed"
+        );
+        assert!(removed > 0, "the history has something below 5 to remove");
+        // Both refuse reads below the raised boundary, so the answers are compared from it on.
+        assert_same("compact(5) after raise(8)", &reference, &incremental, 8);
+        assert_eq!(
+            incremental.compacted_before().unwrap(),
+            8,
+            "the boundary only rises"
+        );
     }
 
     /// Timing, not a correctness check. Builds a 200k-event store (20k DNs, mostly modifies,

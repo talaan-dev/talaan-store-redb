@@ -10,8 +10,15 @@ All notable changes to this project are documented here. The format follows
 - `compact(before)` is incremental: it scans only the events since the previous compaction (plus the last word
   before it of each DN they touch) and deletes only the removed rows. It no longer rebuilds every table, so the
   present state is not rewritten. It stays one write transaction, with the same answers from `before` on.
-- `compact(before)` with `before` at or below the recorded `compacted_before` changes nothing and returns 0, so a
-  retry is safe.
+- Performance, measured once on a 200k-event store (160k events removed, WSL2, shared machine): the first large
+  cut is slower, about 2x (1.1 s before, 2.3 s now), because deleting rows costs more than rebuilding the kept
+  ones. Follow-up cuts are faster (0.5 s before, 0.2 s now). The cost now follows the window since the last cut,
+  not the whole log.
+- `compact(before)` with `before` at or below the point the last compaction scanned to changes nothing and returns
+  0, so a retry is safe. A boundary raised by `raise_compacted_before` does not count: a cut below it still
+  compacts.
+
+### Fixed
 - `compact(before)` with `before` above head + 1 is clamped to head + 1. Before, the boundary could be set past the
   log, and events appended later below it were refused.
 
