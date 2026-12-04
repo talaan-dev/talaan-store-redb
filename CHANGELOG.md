@@ -6,10 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
-- `first_seq()` (talaan-core's `EntryStore` port, next 0.4.x): after `talaan compact`, the oldest position the
-  directory can be read as of is the compaction point, not the oldest kept event (each entry's last event is kept).
-  For the web UI's time scrubber (`Directory::timeline`).
+### Changed
+- `first_seq()` returns the compaction point after `talaan compact`, so time travel and the web UI's time scrubber
+  (`Directory::timeline`) start where the history is whole. Each entry's last event is kept, so before this the
+  oldest kept event could be older than that point. talaan-core's `EntryStore` has had the method since 0.4.5, with
+  that default.
+- talaan-core 0.4.15 (was 0.4.0).
 
 ## [0.4.0] - 2026-11-30
 
