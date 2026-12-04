@@ -647,8 +647,8 @@ impl EntryStore for RedbStore {
         RedbStore::compacted_before(self)
     }
 
-    /// Recorded where `compact` records its own cut, so time travel, history and `first_seq`
-    /// refuse below it the same way. Only ever raised.
+    /// Recorded where `compact` records its own cut, so time travel refuses below it and
+    /// `first_seq` starts there, the same way. Only ever raised.
     fn raise_compacted_before(&self, seq: u64) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(err)?;
         {

@@ -8,8 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - `compacted_before()` and `raise_compacted_before(seq)` (talaan-core 0.4.18's `EntryStore`): a primary reports
-  where compaction cut its history, and a replica records it, so its own store refuses time travel, history and the
-  readable start below that point, as the primary does. The boundary only ever rises; `compact` uses the same one.
+  where compaction cut its history, and a replica records it, so its own store refuses time travel below that point
+  and starts its readable history there, as the primary does (`history()` still returns the kept events, on both).
+  The boundary only ever rises; `compact` uses the same one.
 
 ### Changed
 - talaan-core 0.4.18 (was 0.4.15).
