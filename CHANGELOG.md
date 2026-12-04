@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-04
+
+### Added
+- `import_batch` (talaan-core 0.4.19's `EntryStore`) in one write transaction: a batch is stored whole or not at
+  all, including the compaction boundary a gap in it raises, so a replica or a Raft snapshot install that fails
+  midway leaves the store as it was.
+
+### Changed
+- talaan-core 0.4.19 (was 0.4.18).
+
 ## [0.4.2] - 2026-12-04
 
 ### Added
