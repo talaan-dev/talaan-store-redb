@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
 ### Changed
 - `first_seq()` returns the compaction point after `talaan compact`, so time travel and the web UI's time scrubber
   (`Directory::timeline`) start where the history is whole. Each entry's last event is kept, so before this the
