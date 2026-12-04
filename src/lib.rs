@@ -1426,7 +1426,7 @@ mod tests {
 
     /// `compact` as 0.4.3 had it: the same removals, then a full rebuild of the derived tables.
     /// The oracle for the incremental version. `before` is not clamped: callers stay at or below
-    /// head + 1.
+    /// head + 1. Unlike 0.4.3 it also writes `compacted_scanned`, so `assert_same` can compare it.
     impl RedbStore {
         fn compact_reference(&self, before: u64) -> Result<u64, StoreError> {
             let tx = self.db.begin_write().map_err(err)?;
