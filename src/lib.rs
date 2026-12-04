@@ -643,6 +643,29 @@ impl EntryStore for RedbStore {
         Ok(t.last().map_err(err)?.map(|(k, _)| k.value()).unwrap_or(0))
     }
 
+    fn compacted_before(&self) -> Result<u64, StoreError> {
+        RedbStore::compacted_before(self)
+    }
+
+    /// Recorded where `compact` records its own cut, so time travel, history and `first_seq`
+    /// refuse below it the same way. Only ever raised.
+    fn raise_compacted_before(&self, seq: u64) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(err)?;
+        {
+            let mut meta = tx.open_table(META).map_err(err)?;
+            let prev = meta
+                .get("compacted_before")
+                .map_err(err)?
+                .and_then(|v| v.value().parse::<u64>().ok())
+                .unwrap_or(0);
+            if seq > prev {
+                meta.insert("compacted_before", seq.to_string().as_str())
+                    .map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)
+    }
+
     /// After `compact`, the directory can be read as of `compacted_before` onwards (older
     /// positions are refused), even though older "last word" events are kept.
     fn first_seq(&self) -> Result<u64, StoreError> {
@@ -868,11 +891,31 @@ mod tests {
             let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
             history(&s);
             let truth = answers(&s, before);
+            // Each DN's history from the cutoff on must be untouched too.
+            let dns = ["a", "a2", "b", "c", "d", "e", "f", "g"].map(|u| format!("uid={u},dc=x"));
+            let histories = |s: &RedbStore| -> Vec<Vec<u64>> {
+                dns.iter()
+                    .map(|dn| {
+                        s.history(dn)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|e| e.seq)
+                            .filter(|q| *q >= before)
+                            .collect()
+                    })
+                    .collect()
+            };
+            let truth_history = histories(&s);
             s.compact(before).unwrap();
             assert_eq!(
                 answers(&s, before),
                 truth,
                 "compact({before}) changed an answer at or after it"
+            );
+            assert_eq!(
+                histories(&s),
+                truth_history,
+                "compact({before}) changed a history at or after it"
             );
             if before > 1 {
                 assert!(
@@ -881,6 +924,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A replica records its primary's compaction boundary: from then on its own store refuses
+    /// time travel below it, as the primary does, and its readable history starts there.
+    #[test]
+    fn a_raised_compaction_boundary_is_refused_below_and_only_rises() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        for i in 0..6u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("m"),
+            ))
+            .unwrap();
+        }
+        assert_eq!(EntryStore::compacted_before(&s).unwrap(), 0);
+        assert!(s.entries_at(2).is_ok());
+        s.raise_compacted_before(4).unwrap();
+        assert_eq!(EntryStore::compacted_before(&s).unwrap(), 4);
+        assert!(
+            s.entries_at(3).is_err(),
+            "below the primary's boundary: refused"
+        );
+        assert!(s.entries_at(4).is_ok() && s.entries_at(6).is_ok());
+        assert_eq!(s.first_seq().unwrap(), 4);
+        s.raise_compacted_before(2).unwrap();
+        assert_eq!(
+            EntryStore::compacted_before(&s).unwrap(),
+            4,
+            "never lowered"
+        );
+        s.compact(5).unwrap();
+        assert_eq!(
+            EntryStore::compacted_before(&s).unwrap(),
+            5,
+            "compact and raise share it"
+        );
     }
 
     #[test]
