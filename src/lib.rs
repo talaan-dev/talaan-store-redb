@@ -76,6 +76,27 @@ fn dn_event_key(dn: &str, seq: u64) -> String {
     format!("{dn}\0{seq:020}")
 }
 
+/// The last sequence number in `events`, 0 when the log is empty.
+fn head_of(events: &impl ReadableTable<u64, &'static [u8]>) -> Result<u64, StoreError> {
+    Ok(events
+        .last()
+        .map_err(err)?
+        .map(|(k, _)| k.value())
+        .unwrap_or(0))
+}
+
+/// A numeric META entry, 0 when absent.
+fn meta_u64(
+    meta: &impl ReadableTable<&'static str, &'static str>,
+    key: &str,
+) -> Result<u64, StoreError> {
+    Ok(meta
+        .get(key)
+        .map_err(err)?
+        .and_then(|v| v.value().parse().ok())
+        .unwrap_or(0))
+}
+
 /// Keys in `[prefix, prefix + U+10FFFF)`: everything starting with `prefix`.
 fn prefix_end(prefix: &str) -> String {
     format!("{prefix}\u{10FFFF}")
@@ -183,61 +204,119 @@ impl RedbStore {
     /// event below `before` (its state at the cutoff, or the delete or move that ended it before
     /// then). Every state from `before` on stays exactly as it was, and a replica that stopped
     /// anywhere earlier still catches up to the same directory. Returns events removed.
+    ///
+    /// Incremental: only the events since the previous compaction are scanned, plus the last
+    /// word before it of each DN they touch; only the doomed rows are deleted, and the present
+    /// (`entries`, `tree`, `index`) is untouched. `before` above head + 1 is clamped to head + 1.
+    /// `before` at or below the point compaction has scanned to changes nothing and returns 0. A
+    /// boundary raised by `raise_compacted_before` does not count: events below it were never checked.
     pub fn compact(&self, before: u64) -> Result<u64, StoreError> {
+        // A no-op needs no write transaction; the check is repeated under the write lock below.
+        {
+            let tx = self.db.begin_read().map_err(err)?;
+            let head = head_of(&tx.open_table(EVENTS).map_err(err)?)?;
+            let scanned = meta_u64(&tx.open_table(META).map_err(err)?, "compacted_scanned")?;
+            if before.min(head + 1) <= scanned {
+                return Ok(0);
+            }
+        }
         let tx = self.db.begin_write().map_err(err)?;
-        let mut removed = 0;
+        let (before, prev, scanned) = {
+            let head = head_of(&tx.open_table(EVENTS).map_err(err)?)?;
+            let meta = tx.open_table(META).map_err(err)?;
+            (
+                before.min(head + 1),
+                meta_u64(&meta, "compacted_before")?,
+                meta_u64(&meta, "compacted_scanned")?,
+            )
+        };
+        if before <= scanned {
+            return Ok(0);
+        }
+        let mut doomed = Vec::new();
         {
             let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
-            let mut events = tx.open_table(EVENTS).map_err(err)?;
-            let mut doomed = Vec::new();
-            for r in events.range(..before).map_err(err)? {
+            let events = tx.open_table(EVENTS).map_err(err)?;
+            // The last event below `cut` that touched `dn`, as its target or as a move's source.
+            let last_touch = |dn: &str, cut: u64| -> Result<Option<u64>, StoreError> {
+                let prefix = format!("{dn}\0");
+                Ok(dn_events
+                    .range(prefix.as_str()..dn_event_key(dn, cut).as_str())
+                    .map_err(err)?
+                    .next_back()
+                    .transpose()
+                    .map_err(err)?
+                    .and_then(|(key, _)| {
+                        key.value()
+                            .rsplit_once('\0')
+                            .and_then(|(_, s)| s.parse::<u64>().ok())
+                    }))
+            };
+            // Keep each DN's last word before the cutoff, deletes and moves-away included: a
+            // replica that was behind still holds older entries and must learn they are gone.
+            let kept = |ev: &DirectoryEvent, seq: u64| -> Result<bool, StoreError> {
+                let last = |dn: &str| Ok::<_, StoreError>(last_touch(dn, before)? == Some(seq));
+                Ok(last(&ev.dn)?
+                    || match &ev.from {
+                        Some(from) => last(from)?,
+                        None => false,
+                    })
+            };
+            let mut touched = BTreeSet::new();
+            for r in events.range(scanned..before).map_err(err)? {
                 let (k, v) = r.map_err(err)?;
                 let ev: DirectoryEvent = decode(v.value())?;
-                // The DN's newest event below the cutoff: what it was at `before`. (Its newest event
-                // overall would drop that state for a DN that changed again after the cutoff.)
-                let newest = |dn: &str| -> Result<Option<u64>, StoreError> {
-                    let prefix = format!("{dn}\0");
-                    Ok(dn_events
-                        .range(prefix.as_str()..dn_event_key(dn, before).as_str())
-                        .map_err(err)?
-                        .next_back()
-                        .transpose()
-                        .map_err(err)?
-                        .and_then(|(key, _)| {
-                            key.value()
-                                .rsplit_once('\0')
-                                .and_then(|(_, s)| s.parse::<u64>().ok())
-                        }))
-                };
-                // Keep each DN's last word before the cutoff, deletes and moves-away included: a
-                // replica that was behind still holds older entries and must learn they are gone.
-                let last_word = newest(&ev.dn)? == Some(k.value())
-                    || match &ev.from {
-                        Some(from) => newest(from)? == Some(k.value()),
-                        None => false,
-                    };
-                if !last_word {
+                if !kept(&ev, k.value())? {
                     doomed.push(k.value());
                 }
+                touched.insert(ev.dn.clone());
+                touched.extend(ev.from.clone());
             }
-            drop(dn_events);
+            // A DN's last word before `scanned` is a candidate again if the window touched it: the
+            // window may hold its newer event. Earlier events were settled by the last compaction.
+            let mut older = BTreeSet::new();
+            for dn in &touched {
+                older.extend(last_touch(dn, scanned)?);
+            }
+            for seq in older {
+                let ev = self
+                    .event(&events, seq)?
+                    .ok_or_else(|| err(format!("dn_events names a missing event {seq}")))?;
+                if !kept(&ev, seq)? {
+                    doomed.push(seq);
+                }
+            }
+        }
+        let mut removed = 0;
+        {
+            let mut events = tx.open_table(EVENTS).map_err(err)?;
+            let mut dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+            let mut hindex = tx.open_table(HINDEX).map_err(err)?;
             for seq in doomed {
-                events.remove(seq).map_err(err)?;
+                let ev: DirectoryEvent = events
+                    .remove(seq)
+                    .map_err(err)?
+                    .ok_or_else(|| err(format!("missing event {seq}")))
+                    .and_then(|v| decode(v.value()))?;
+                dn_events
+                    .remove(dn_event_key(&ev.dn, seq).as_str())
+                    .map_err(err)?;
+                if let Some(from) = &ev.from {
+                    dn_events
+                        .remove(dn_event_key(from, seq).as_str())
+                        .map_err(err)?;
+                }
+                self.index_history(&mut hindex, &ev, false)?;
                 removed += 1;
             }
         }
-        self.rebuild(&tx)?;
-        let prev = {
-            let meta = tx.open_table(META).map_err(err)?;
-            meta.get("compacted_before")
-                .map_err(err)?
-                .and_then(|v| v.value().parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        tx.open_table(META)
-            .map_err(err)?
-            .insert("compacted_before", before.max(prev).to_string().as_str())
-            .map_err(err)?;
+        {
+            let mut meta = tx.open_table(META).map_err(err)?;
+            meta.insert("compacted_before", before.max(prev).to_string().as_str())
+                .map_err(err)?;
+            meta.insert("compacted_scanned", before.to_string().as_str())
+                .map_err(err)?;
+        }
         tx.commit().map_err(err)?;
         Ok(removed)
     }
@@ -271,7 +350,7 @@ impl RedbStore {
         for r in events.iter().map_err(err)? {
             let (k, v) = r.map_err(err)?;
             let ev: DirectoryEvent = decode(v.value())?;
-            self.index_history(&mut hindex, &ev)?;
+            self.index_history(&mut hindex, &ev, true)?;
             dn_events
                 .insert(dn_event_key(&ev.dn, k.value()).as_str(), ())
                 .map_err(err)?;
@@ -307,22 +386,24 @@ impl RedbStore {
         Ok(())
     }
 
-    /// Record every indexed value the entry holds after `ev` (append-only).
+    /// Record (`add`) or drop the indexed values the entry holds after `ev`. History is append-only;
+    /// compaction drops the rows of the events it removes.
     fn index_history(
         &self,
         hindex: &mut Table<&str, ()>,
         ev: &DirectoryEvent,
+        add: bool,
     ) -> Result<(), StoreError> {
         let Some(e) = &ev.entry else { return Ok(()) };
         for (attr, a) in &e.attrs {
             if self.indexed.iter().any(|x| x == attr) {
                 for v in &a.values {
-                    hindex
-                        .insert(
-                            format!("{}\0{:020}", index_key(attr, v, &ev.dn), ev.seq).as_str(),
-                            (),
-                        )
-                        .map_err(err)?;
+                    let k = format!("{}\0{:020}", index_key(attr, v, &ev.dn), ev.seq);
+                    if add {
+                        hindex.insert(k.as_str(), ()).map_err(err)?;
+                    } else {
+                        hindex.remove(k.as_str()).map_err(err)?;
+                    }
                 }
             }
         }
@@ -368,7 +449,7 @@ impl RedbStore {
         dn_events
             .insert(dn_event_key(&ev.dn, ev.seq).as_str(), ())
             .map_err(err)?;
-        self.index_history(&mut tx.open_table(HINDEX).map_err(err)?, ev)?;
+        self.index_history(&mut tx.open_table(HINDEX).map_err(err)?, ev, true)?;
         Ok(())
     }
 
@@ -1340,6 +1421,440 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    /// `compact` as 0.4.3 had it: the same removals, then a full rebuild of the derived tables.
+    /// The oracle for the incremental version. `before` is not clamped: callers stay at or below
+    /// head + 1. Unlike 0.4.3 it also writes `compacted_scanned`, so `assert_same` can compare it.
+    impl RedbStore {
+        fn compact_reference(&self, before: u64) -> Result<u64, StoreError> {
+            let tx = self.db.begin_write().map_err(err)?;
+            let mut removed = 0;
+            {
+                let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+                let mut events = tx.open_table(EVENTS).map_err(err)?;
+                let mut doomed = Vec::new();
+                for r in events.range(..before).map_err(err)? {
+                    let (k, v) = r.map_err(err)?;
+                    let ev: DirectoryEvent = decode(v.value())?;
+                    let newest = |dn: &str| -> Result<Option<u64>, StoreError> {
+                        let prefix = format!("{dn}\0");
+                        Ok(dn_events
+                            .range(prefix.as_str()..dn_event_key(dn, before).as_str())
+                            .map_err(err)?
+                            .next_back()
+                            .transpose()
+                            .map_err(err)?
+                            .and_then(|(key, _)| {
+                                key.value()
+                                    .rsplit_once('\0')
+                                    .and_then(|(_, s)| s.parse::<u64>().ok())
+                            }))
+                    };
+                    let last_word = newest(&ev.dn)? == Some(k.value())
+                        || match &ev.from {
+                            Some(from) => newest(from)? == Some(k.value()),
+                            None => false,
+                        };
+                    if !last_word {
+                        doomed.push(k.value());
+                    }
+                }
+                drop(dn_events);
+                for seq in doomed {
+                    events.remove(seq).map_err(err)?;
+                    removed += 1;
+                }
+            }
+            self.rebuild(&tx)?;
+            let prev = {
+                let meta = tx.open_table(META).map_err(err)?;
+                meta.get("compacted_before")
+                    .map_err(err)?
+                    .and_then(|v| v.value().parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            tx.open_table(META)
+                .map_err(err)?
+                .insert("compacted_before", before.max(prev).to_string().as_str())
+                .map_err(err)?;
+            tx.open_table(META)
+                .map_err(err)?
+                .insert("compacted_scanned", before.to_string().as_str())
+                .map_err(err)?;
+            tx.commit().map_err(err)?;
+            Ok(removed)
+        }
+    }
+
+    impl RedbStore {
+        fn compacted_scanned(&self) -> u64 {
+            let tx = self.db.begin_read().unwrap();
+            meta_u64(&tx.open_table(META).unwrap(), "compacted_scanned").unwrap()
+        }
+    }
+
+    /// Every row of every table except META: the exact derived state, byte for byte.
+    fn dump(s: &RedbStore) -> Vec<(String, Vec<u8>)> {
+        let tx = s.db.begin_read().unwrap();
+        let mut out = Vec::new();
+        for r in tx.open_table(EVENTS).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out.push((format!("events {}", k.value()), v.value().to_vec()));
+        }
+        for r in tx.open_table(ENTRIES).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out.push((format!("entries {}", k.value()), v.value().to_vec()));
+        }
+        for r in tx.open_table(TREE).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out.push((format!("tree {}", k.value()), v.value().as_bytes().to_vec()));
+        }
+        for r in tx.open_table(INDEX).unwrap().iter().unwrap() {
+            let (k, _) = r.unwrap();
+            out.push((format!("index {}", k.value()), vec![]));
+        }
+        for r in tx.open_table(DN_EVENTS).unwrap().iter().unwrap() {
+            let (k, _) = r.unwrap();
+            out.push((format!("dn_events {}", k.value()), vec![]));
+        }
+        for r in tx.open_table(HINDEX).unwrap().iter().unwrap() {
+            let (k, _) = r.unwrap();
+            out.push((format!("hindex {}", k.value()), vec![]));
+        }
+        out
+    }
+
+    /// splitmix64: a small deterministic generator, so the property test needs no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn pick(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    const POOL: usize = 7;
+
+    fn pool_dn(i: usize) -> String {
+        format!("uid=p{i},dc=x")
+    }
+
+    /// A random valid history over a small DN pool: adds, modifies, deletes, moves away, moves
+    /// in, and re-adds of a DN that was deleted or moved away.
+    fn random_history(seed: u64, len: usize) -> Vec<PendingEvent> {
+        let mut rng = Rng(seed);
+        let mut live = [false; POOL];
+        let mails = ["a", "b", "c"];
+        let mut out = Vec::with_capacity(len);
+        for step in 0..len {
+            let t = rng.pick(POOL as u64) as usize;
+            let mail = mails[rng.pick(3) as usize];
+            let at = step as u64 * 10 + rng.pick(10);
+            let free: Vec<usize> = (0..POOL).filter(|&i| i != t && !live[i]).collect();
+            let taken: Vec<usize> = (0..POOL).filter(|&i| i != t && live[i]).collect();
+            let action = rng.pick(5);
+            let ev = if live[t] {
+                if action == 2 {
+                    live[t] = false;
+                    pending(&pool_dn(t), EventKind::Deleted, at, None)
+                } else if action == 3 && !free.is_empty() {
+                    let to = free[rng.pick(free.len() as u64) as usize];
+                    live[t] = false;
+                    live[to] = true;
+                    let mut p = pending(&pool_dn(to), EventKind::Renamed, at, Some(mail));
+                    p.from = Some(pool_dn(t));
+                    p
+                } else {
+                    pending(&pool_dn(t), EventKind::Modified, at, Some(mail))
+                }
+            } else if action < 2 && !taken.is_empty() {
+                let from = taken[rng.pick(taken.len() as u64) as usize];
+                live[from] = false;
+                live[t] = true;
+                let mut p = pending(&pool_dn(t), EventKind::Renamed, at, Some(mail));
+                p.from = Some(pool_dn(from));
+                p
+            } else {
+                live[t] = true;
+                pending(&pool_dn(t), EventKind::Added, at, Some(mail))
+            };
+            out.push(ev);
+        }
+        out
+    }
+
+    fn store_with(dir: &tempfile::TempDir, name: &str, evs: &[PendingEvent]) -> RedbStore {
+        let s = RedbStore::open(&dir.path().join(name)).unwrap();
+        if !evs.is_empty() {
+            s.commit_batch(evs.to_vec()).unwrap();
+        }
+        s
+    }
+
+    /// Two stores must agree exactly: every derived row, and every answer from `before` on
+    /// (entries_at, candidates_at for each mail value, history of each DN).
+    fn assert_same(what: &str, a: &RedbStore, b: &RedbStore, before: u64) {
+        assert_eq!(dump(a), dump(b), "{what}: derived rows differ");
+        assert_eq!(
+            a.compacted_scanned(),
+            b.compacted_scanned(),
+            "{what}: scan point"
+        );
+        assert_eq!(
+            a.compacted_before().unwrap(),
+            b.compacted_before().unwrap(),
+            "{what}"
+        );
+        let head = a.head().unwrap();
+        for s in before.min(head)..=head {
+            assert_eq!(
+                a.entries_at(s).unwrap(),
+                b.entries_at(s).unwrap(),
+                "{what}: entries_at({s})"
+            );
+            for m in ["a", "b", "c"] {
+                let f = Filter::Equal("mail".into(), m.into());
+                assert_eq!(
+                    a.candidates_at(s, "", Scope::Sub, &f).unwrap(),
+                    b.candidates_at(s, "", Scope::Sub, &f).unwrap(),
+                    "{what}: candidates_at({s}, mail={m})"
+                );
+            }
+        }
+        for i in 0..POOL {
+            let dn = pool_dn(i);
+            let from_cut = |s: &RedbStore| -> Vec<String> {
+                s.history(&dn)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.seq >= before)
+                    .map(|e| serde_json::to_string(&e).unwrap())
+                    .collect()
+            };
+            assert_eq!(
+                from_cut(a),
+                from_cut(b),
+                "{what}: history of {dn} from {before}"
+            );
+        }
+    }
+
+    /// Property: for random histories and several cutoffs, the incremental `compact` leaves
+    /// exactly the rows and answers of the 0.4.3 algorithm, and compacting in chunks ends in the
+    /// same state as one compaction.
+    /// Parameters: 40 histories, seeds 0x5EED_0000..0x5EED_0027, 20 to 139 events each; per
+    /// history the cutoffs 1, head, head + 1 and three random cutoffs in 1..=head; per cutoff a
+    /// chunked run with two random earlier cuts.
+    #[test]
+    fn incremental_compaction_matches_the_reference_on_random_histories() {
+        let dir = tempfile::tempdir().unwrap();
+        for h in 0..40u64 {
+            let seed = 0x5EED_0000 + h;
+            let evs = random_history(seed, 20 + (h as usize * 7) % 120);
+            let head = evs.len() as u64;
+            let mut cuts = vec![1, head, head + 1];
+            let mut rng = Rng(seed ^ 0x00C0_FFEE);
+            cuts.extend((0..3).map(|_| 1 + rng.pick(head)));
+            cuts.sort_unstable();
+            cuts.dedup();
+            for before in cuts {
+                let what = format!("seed {seed:#x}, head {head}, compact({before})");
+                let reference = store_with(&dir, &format!("r{h}-{before}.redb"), &evs);
+                let incremental = store_with(&dir, &format!("i{h}-{before}.redb"), &evs);
+                let removed_ref = reference.compact_reference(before).unwrap();
+                let removed = incremental.compact(before).unwrap();
+                assert_eq!(removed, removed_ref, "{what}: events removed");
+                assert_same(&what, &reference, &incremental, before);
+
+                // The chunked runs are what reach the `older` loop of `compact`: the window's DNs
+                // have last words below c1, which the second chunk must re-check.
+                if before >= 3 {
+                    let c1 = 1 + rng.pick(before - 2);
+                    let c2 = c1 + 1 + rng.pick(before - 1 - c1);
+                    let chunked = store_with(&dir, &format!("c{h}-{before}.redb"), &evs);
+                    chunked.compact(c1).unwrap();
+                    chunked.compact(c2).unwrap();
+                    chunked.compact(before).unwrap();
+                    assert_same(
+                        &format!("{what}, chunks {c1},{c2}"),
+                        &incremental,
+                        &chunked,
+                        before,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A repeated or earlier `before` changes nothing and returns 0; `before` past the head is
+    /// clamped to head + 1, and the store keeps working from there.
+    #[test]
+    fn compact_is_idempotent_and_clamps_before_to_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(7, 60);
+        let head = evs.len() as u64;
+        let s = store_with(&dir, "idem.redb", &evs);
+        let first = s.compact(30).unwrap();
+        assert!(first > 0, "the history has something to remove");
+        let after_first = dump(&s);
+        assert_eq!(s.compact(30).unwrap(), 0, "a retry is a no-op");
+        assert_eq!(s.compact(20).unwrap(), 0, "an earlier cut is a no-op");
+        assert_eq!(s.compact(0).unwrap(), 0);
+        assert_eq!(dump(&s), after_first);
+        assert_eq!(s.compacted_before().unwrap(), 30);
+
+        // Past the head: clamped, so it equals compacting at head + 1 exactly.
+        let far = store_with(&dir, "far.redb", &evs);
+        let near = store_with(&dir, "near.redb", &evs);
+        far.compact(head + 100).unwrap();
+        near.compact(head + 1).unwrap();
+        assert_eq!(dump(&far), dump(&near));
+        assert_eq!(far.compacted_before().unwrap(), head + 1);
+        // New events after a clamped compaction are answerable from their seq on; the clamp did
+        // not leave a boundary above them.
+        for i in 0..3 {
+            far.commit(pending(
+                &pool_dn(i),
+                EventKind::Modified,
+                9_999 + i as u64,
+                Some("z"),
+            ))
+            .unwrap();
+        }
+        for s in head + 1..=head + 3 {
+            assert!(far.entries_at(s).is_ok(), "entries_at({s}) after the clamp");
+        }
+        assert!(
+            far.entries_at(head).is_err(),
+            "history before the boundary is still refused"
+        );
+    }
+
+    /// A boundary raised without compaction (a replica, a gapped import) does not stop the next
+    /// compaction: it still scans everything below its cut, and it matches the reference.
+    #[test]
+    fn a_raised_boundary_does_not_change_what_the_next_compaction_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(11, 90);
+        let reference = store_with(&dir, "raise-r.redb", &evs);
+        let incremental = store_with(&dir, "raise-i.redb", &evs);
+        for s in [&reference, &incremental] {
+            s.raise_compacted_before(3).unwrap();
+        }
+        reference.compact_reference(6).unwrap();
+        incremental.compact(6).unwrap();
+        assert_same("after compact(6)", &reference, &incremental, 6);
+        reference.compact_reference(10).unwrap();
+        incremental.compact(10).unwrap();
+        assert_same("after compact(10)", &reference, &incremental, 10);
+    }
+
+    /// A cut at or below a raised boundary still compacts: the boundary is only a promise about
+    /// what is refused, not about what was scanned.
+    #[test]
+    fn a_cut_below_a_raised_boundary_still_compacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(23, 40);
+        let reference = store_with(&dir, "below-r.redb", &evs);
+        let incremental = store_with(&dir, "below-i.redb", &evs);
+        for s in [&reference, &incremental] {
+            s.raise_compacted_before(8).unwrap();
+        }
+        let removed = incremental.compact(5).unwrap();
+        assert_eq!(
+            removed,
+            reference.compact_reference(5).unwrap(),
+            "events removed"
+        );
+        assert!(removed > 0, "the history has something below 5 to remove");
+        // Both refuse reads below the raised boundary, so the answers are compared from it on.
+        assert_same("compact(5) after raise(8)", &reference, &incremental, 8);
+        assert_eq!(
+            incremental.compacted_before().unwrap(),
+            8,
+            "the boundary only rises"
+        );
+    }
+
+    /// Timing, not a correctness check. Builds a 200k-event store (20k DNs, mostly modifies,
+    /// some adds, deletes and moves), copies it, then times the 0.4.3 algorithm and the
+    /// incremental one on identical copies: a first compaction at 90% of the head, then a
+    /// follow-up at 92%. Run: `~/.cache/kyle-build.sh test --release -- --ignored --nocapture
+    /// compact_timing`. Set TALAAN_BENCH_DIR to a disk path (the default temp dir may be tmpfs).
+    #[test]
+    #[ignore]
+    fn compact_timing_on_a_large_store() {
+        let root = std::env::var_os("TALAAN_BENCH_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        let (a_path, b_path) = (dir.path().join("a.redb"), dir.path().join("b.redb"));
+        let total: u64 = 200_000;
+        {
+            let s = RedbStore::open(&a_path).unwrap();
+            let mut rng = Rng(42);
+            let mut batch = Vec::new();
+            for i in 0..total {
+                let t = rng.pick(20_000) as usize;
+                let at = i * 10;
+                let mail = format!("m{}", rng.pick(1000));
+                let ev = match rng.pick(20) {
+                    0 => pending(&format!("uid=n{t},dc=x"), EventKind::Deleted, at, None),
+                    1 => pending(
+                        &format!("uid=n{t},dc=x"),
+                        EventKind::Added,
+                        at,
+                        Some(mail.as_str()),
+                    ),
+                    2 => {
+                        let mut p = pending(
+                            &format!("uid=n{t},dc=x"),
+                            EventKind::Renamed,
+                            at,
+                            Some(mail.as_str()),
+                        );
+                        p.from = Some(format!("uid=n{},dc=x", rng.pick(20_000)));
+                        p
+                    }
+                    _ => pending(
+                        &format!("uid=n{t},dc=x"),
+                        EventKind::Modified,
+                        at,
+                        Some(mail.as_str()),
+                    ),
+                };
+                batch.push(ev);
+                if batch.len() == 5_000 {
+                    s.commit_batch(std::mem::take(&mut batch)).unwrap();
+                }
+            }
+            s.commit_batch(batch).unwrap();
+            assert_eq!(s.head().unwrap(), total);
+        }
+        std::fs::copy(&a_path, &b_path).unwrap();
+        let old = RedbStore::open(&a_path).unwrap();
+        let new = RedbStore::open(&b_path).unwrap();
+        for (label, cut) in [("90%", total * 90 / 100), ("92%", total * 92 / 100)] {
+            let t = std::time::Instant::now();
+            let removed_old = old.compact_reference(cut).unwrap();
+            let old_ms = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let removed_new = new.compact(cut).unwrap();
+            let new_ms = t.elapsed().as_millis();
+            assert_eq!(removed_old, removed_new, "{label}");
+            eprintln!(
+                "compact_timing {label} cut={cut}: removed {removed_new}; reference {old_ms} ms, incremental {new_ms} ms"
+            );
+        }
+        assert_eq!(
+            old.events_after(0, usize::MAX).unwrap().len(),
+            new.events_after(0, usize::MAX).unwrap().len()
         );
     }
 }
