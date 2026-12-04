@@ -641,6 +641,16 @@ impl EntryStore for RedbStore {
         Ok(t.last().map_err(err)?.map(|(k, _)| k.value()).unwrap_or(0))
     }
 
+    /// After `compact`, the directory can be read as of `compacted_before` onwards (older
+    /// positions are refused), even though older "last word" events are kept.
+    fn first_seq(&self) -> Result<u64, StoreError> {
+        let before = self.compacted_before()?;
+        if before > 0 {
+            return Ok(before.min(self.head()?));
+        }
+        Ok(self.events_after(0, 1)?.first().map_or(0, |e| e.seq))
+    }
+
     fn events_after(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEvent>, StoreError> {
         let tx = self.db.begin_read().map_err(err)?;
         let t = tx.open_table(EVENTS).map_err(err)?;
@@ -956,6 +966,30 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn first_seq_is_where_readable_history_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        assert_eq!(s.first_seq().unwrap(), 0, "empty");
+        for i in 0..5 {
+            s.commit(pending(
+                &format!("cn=f{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("m"),
+            ))
+            .unwrap();
+        }
+        assert_eq!(s.first_seq().unwrap(), 1);
+        s.compact(4).unwrap();
+        assert_eq!(
+            s.first_seq().unwrap(),
+            4,
+            "the compaction point, not the oldest kept event"
+        );
+        assert!(s.entries_at(3).is_err() && s.entries_at(4).is_ok());
     }
 
     #[test]
