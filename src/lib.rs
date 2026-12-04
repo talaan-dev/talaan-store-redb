@@ -839,6 +839,15 @@ mod tests {
             mv.from = Some(a.into());
             s.commit(mv).unwrap();
             ev(b, EventKind::Modified, 9, Some("b2")); // 9
+            // d is renamed to e, which changes before and after later cutoffs: the rename stays as
+            // d's last word, and e's state at the cutoff must be its change at 11, not the rename.
+            ev("uid=d,dc=x", EventKind::Added, 10, Some("d1")); // 10
+            let mut mv = pending("uid=e,dc=x", EventKind::Renamed, 11, Some("e-at-rename")); // 11
+            mv.from = Some("uid=d,dc=x".into());
+            s.commit(mv).unwrap();
+            ev("uid=e,dc=x", EventKind::Modified, 12, Some("e2")); // 12
+            ev("uid=g,dc=x", EventKind::Added, 13, Some("g")); // 13
+            ev("uid=e,dc=x", EventKind::Modified, 14, Some("e3")); // 14
         };
         let answers = |s: &RedbStore, from: u64| -> Vec<(u64, Vec<String>)> {
             (from..=s.head().unwrap())
@@ -854,7 +863,7 @@ mod tests {
                 })
                 .collect()
         };
-        for before in 1..=9 {
+        for before in 1..=14 {
             let dir = tempfile::tempdir().unwrap();
             let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
             history(&s);
