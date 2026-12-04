@@ -818,6 +818,75 @@ mod tests {
     }
 
     #[test]
+    fn scratch_b1_compact_keeps_state_from_before_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        let a = "uid=a,dc=x";
+        let filler = |i: u64| pending(&format!("uid=f{i},dc=x"), EventKind::Added, 10 + i, Some("f"));
+        s.commit(filler(1)).unwrap(); // 1
+        s.commit(pending(a, EventKind::Added, 20, Some("a-v1"))).unwrap(); // 2 add
+        s.commit(pending(a, EventKind::Modified, 30, Some("a-v2"))).unwrap(); // 3 modify
+        s.commit(filler(4)).unwrap(); // 4
+        s.commit(filler(5)).unwrap(); // 5
+        s.commit(pending(a, EventKind::Modified, 60, Some("a-v3"))).unwrap(); // 6 modify
+        let mut mv = pending("uid=b,dc=x", EventKind::Renamed, 70, Some("a-v3")); // 7 renamed away
+        mv.from = Some(a.into());
+        s.commit(mv).unwrap();
+        let head = s.head().unwrap();
+        let snap = |s: &RedbStore| -> Vec<(u64, Vec<String>)> {
+            (4..=head).map(|q| {
+                let mut v: Vec<String> = s.entries_at(q).unwrap().iter()
+                    .map(|e| format!("{}={:?}", e.dn, e.get("mail"))).collect();
+                v.sort(); (q, v)
+            }).collect()
+        };
+        let before = snap(&s);
+        let removed = s.compact(4).unwrap();
+        eprintln!("compact(4) removed {removed} events");
+        let after = snap(&s);
+        for ((q, b), (_, a2)) in before.iter().zip(after.iter()) {
+            if b != a2 { eprintln!("DIFF at seq {q}:\n  before: {b:?}\n  after:  {a2:?}"); }
+        }
+        assert_eq!(before, after, "time travel from `before` on must not change");
+    }
+
+    #[test]
+    fn scratch_m3_replica_of_a_compacted_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = RedbStore::open(&dir.path().join("p.redb")).unwrap();
+        for i in 0..6u64 {
+            p.commit(pending(&format!("uid=u{i},dc=x"), EventKind::Added, 10 + i, Some("v1"))).unwrap();
+        }
+        p.commit(pending("uid=u0,dc=x", EventKind::Modified, 100, Some("v2"))).unwrap(); // 7
+        p.compact(5).unwrap();
+        eprintln!("primary entries_at(2): {:?}", p.entries_at(2).map(|v| v.len()));
+        let r = RedbStore::open(&dir.path().join("r.redb")).unwrap();
+        for ev in p.events_after(0, 1000).unwrap() { r.import(&ev).unwrap(); }
+        eprintln!("replica head {} compacted_before {}", r.head().unwrap(), r.compacted_before().unwrap());
+        for q in [2u64, 4, 5, 7] {
+            eprintln!("seq {q}: primary {:?} | replica {:?}",
+                p.entries_at(q).map(|v| v.len()).map_err(|e| e.0),
+                r.entries_at(q).map(|v| v.len()).map_err(|e| e.0));
+        }
+    }
+
+    #[test]
+    fn scratch_q2_older_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        s.commit(pending("uid=x,dc=x", EventKind::Added, 1, Some("x1"))).unwrap(); // 1
+        let mut mv = pending("uid=y,dc=x", EventKind::Renamed, 2, Some("y-at-rename")); // 2 x -> y
+        mv.from = Some("uid=x,dc=x".into()); s.commit(mv).unwrap();
+        s.commit(pending("uid=y,dc=x", EventKind::Modified, 3, Some("y-later"))).unwrap(); // 3
+        s.commit(pending("uid=f,dc=x", EventKind::Added, 4, Some("f"))).unwrap(); // 4
+        s.commit(pending("uid=y,dc=x", EventKind::Modified, 5, Some("y-after-cutoff"))).unwrap(); // 5
+        let show = |s: &RedbStore| s.entries_at(4).unwrap().iter().map(|e| format!("{}={:?}", e.dn, e.get("mail"))).collect::<Vec<_>>();
+        eprintln!("before compact, at 4: {:?}", show(&s));
+        s.compact(4).unwrap();
+        eprintln!("after  compact, at 4: {:?}", show(&s));
+    }
+
+    #[test]
     fn log_projection_and_time_travel() {
         let dir = tempfile::tempdir().unwrap();
         let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
