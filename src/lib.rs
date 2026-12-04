@@ -145,9 +145,9 @@ impl RedbStore {
     }
 
     /// Remove history before `before`: every event older than it goes, except each DN's newest
-    /// event (the full state of a live entry, or the delete or move that ended it). The current
-    /// directory and every state from `before` on stay exactly as they were, and a replica that
-    /// stopped anywhere earlier still catches up to the same directory. Returns events removed.
+    /// event below `before` (its state at the cutoff, or the delete or move that ended it before
+    /// then). Every state from `before` on stays exactly as it was, and a replica that stopped
+    /// anywhere earlier still catches up to the same directory. Returns events removed.
     pub fn compact(&self, before: u64) -> Result<u64, StoreError> {
         let tx = self.db.begin_write().map_err(err)?;
         let mut removed = 0;
@@ -158,10 +158,12 @@ impl RedbStore {
             for r in events.range(..before).map_err(err)? {
                 let (k, v) = r.map_err(err)?;
                 let ev: DirectoryEvent = decode(v.value())?;
+                // The DN's newest event below the cutoff: what it was at `before`. (Its newest event
+                // overall would drop that state for a DN that changed again after the cutoff.)
                 let newest = |dn: &str| -> Result<Option<u64>, StoreError> {
                     let prefix = format!("{dn}\0");
                     Ok(dn_events
-                        .range(prefix.as_str()..prefix_end(&prefix).as_str())
+                        .range(prefix.as_str()..dn_event_key(dn, before).as_str())
                         .map_err(err)?
                         .next_back()
                         .transpose()
@@ -172,8 +174,8 @@ impl RedbStore {
                                 .and_then(|(_, s)| s.parse::<u64>().ok())
                         }))
                 };
-                // Keep each DN's last word, deletes and moves-away included: a replica that was
-                // behind still holds older entries and must learn they are gone.
+                // Keep each DN's last word before the cutoff, deletes and moves-away included: a
+                // replica that was behind still holds older entries and must learn they are gone.
                 let last_word = newest(&ev.dn)? == Some(k.value())
                     || match &ev.from {
                         Some(from) => newest(from)? == Some(k.value()),
@@ -814,6 +816,61 @@ mod tests {
                     .with("objectClass", &["person"])
             }),
             from: None,
+        }
+    }
+
+    /// Compaction removes history only before the cutoff: every answer from the cutoff on is the
+    /// same as before it, whatever happened to each entry after it.
+    #[test]
+    fn compact_keeps_every_state_from_the_cutoff_on() {
+        let history = |s: &RedbStore| {
+            let ev = |dn: &str, kind, at, mail: Option<&str>| {
+                s.commit(pending(dn, kind, at, mail)).unwrap()
+            };
+            let (a, b, c) = ("uid=a,dc=x", "uid=b,dc=x", "uid=c,dc=x");
+            ev("uid=f,dc=x", EventKind::Added, 1, Some("f")); // 1
+            ev(a, EventKind::Added, 2, Some("a1")); // 2
+            ev(a, EventKind::Modified, 3, Some("a2")); // 3
+            ev(c, EventKind::Added, 4, Some("c1")); // 4
+            ev(c, EventKind::Deleted, 5, None); // 5: gone before later cutoffs
+            ev(b, EventKind::Added, 6, Some("b1")); // 6
+            ev(a, EventKind::Modified, 7, Some("a3")); // 7: a changes again after early cutoffs
+            let mut mv = pending("uid=a2,dc=x", EventKind::Renamed, 8, Some("a3")); // 8: a moves away
+            mv.from = Some(a.into());
+            s.commit(mv).unwrap();
+            ev(b, EventKind::Modified, 9, Some("b2")); // 9
+        };
+        let answers = |s: &RedbStore, from: u64| -> Vec<(u64, Vec<String>)> {
+            (from..=s.head().unwrap())
+                .map(|q| {
+                    let mut v: Vec<String> = s
+                        .entries_at(q)
+                        .unwrap()
+                        .iter()
+                        .map(|e| format!("{}={:?}", e.dn, e.get("mail")))
+                        .collect();
+                    v.sort();
+                    (q, v)
+                })
+                .collect()
+        };
+        for before in 1..=9 {
+            let dir = tempfile::tempdir().unwrap();
+            let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+            history(&s);
+            let truth = answers(&s, before);
+            s.compact(before).unwrap();
+            assert_eq!(
+                answers(&s, before),
+                truth,
+                "compact({before}) changed an answer at or after it"
+            );
+            if before > 1 {
+                assert!(
+                    s.entries_at(before - 1).is_err(),
+                    "compact({before}) must refuse earlier points"
+                );
+            }
         }
     }
 

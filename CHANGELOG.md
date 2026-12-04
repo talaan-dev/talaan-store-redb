@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **`compact` kept too little history.** For an entry that changed again after the cutoff, compaction removed the
+  events that described it at the cutoff, so time travel between the cutoff and the entry's next change could omit
+  the entry, without an error. Compaction now keeps each entry's state at the cutoff; every answer from the cutoff on
+  is the same as before compacting (tested for every cutoff). History already lost by an earlier `talaan compact` can
+  only be recovered from a backup made before it.
+
 ## [0.4.1] - 2026-12-04
 
 ### Changed
