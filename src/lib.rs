@@ -35,6 +35,41 @@ const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 /// Bumped whenever the index layout changes; a mismatch triggers a rebuild on open.
 const LAYOUT: &str = "4";
 
+/// Values whose canonical forms fix what a matching rule does; see `rules_fingerprint`.
+const RULE_PROBES: &[&str] = &[
+    "Alice  Smith",
+    " 0100 ",
+    "+1000",
+    "-5",
+    "uid=A, dc=X",
+    "20261205120000Z",
+    "20261205120000.5+0100",
+    "ÄÖß",
+    "#'101'B",
+];
+
+/// What each indexed attribute's rule does to the probes. Index keys are those canonical forms,
+/// so a core rule change must rebuild the index even when LAYOUT is unchanged.
+fn rules_fingerprint(indexed: &[String]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for a in indexed {
+        let rule = matching::rules_for(a);
+        eat(a.as_bytes());
+        eat(&[u8::from(rule.is_text())]);
+        for p in RULE_PROBES {
+            eat(rule.canonical(p).unwrap_or_else(|| "!".into()).as_bytes());
+            eat(&[0]);
+        }
+    }
+    format!("{h:016x}")
+}
+
 /// Attributes indexed by default: what directory clients search on.
 pub const DEFAULT_INDEXED: &[&str] = &[
     "objectclass",
@@ -118,6 +153,14 @@ impl RedbStore {
     /// Open with a custom list of indexed attributes. Indexes are rebuilt when the list or
     /// the layout changed since the file was last opened.
     pub fn open_with(path: &Path, indexed: &[&str]) -> Result<Self, StoreError> {
+        if let Some(a) = indexed
+            .iter()
+            .find(|a| talaan_core::domain::entry::is_secret(a))
+        {
+            return Err(StoreError(format!(
+                "{a} holds secrets and can't be indexed"
+            )));
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
@@ -126,7 +169,11 @@ impl RedbStore {
         indexed.sort();
         indexed.dedup();
         let store = Self { db, indexed };
-        let signature = format!("{LAYOUT}:{}", store.indexed.join(","));
+        let signature = format!(
+            "{LAYOUT}:{}:{}",
+            rules_fingerprint(&store.indexed),
+            store.indexed.join(",")
+        );
         let tx = store.db.begin_write().map_err(err)?;
         let current = {
             tx.open_table(ENTRIES).map_err(err)?;
@@ -2128,5 +2175,186 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
         let s = RedbStore::open(&path).unwrap();
         assert_eq!(dump_text(&s), written);
         assert_index_never_misses(&s);
+    }
+
+    fn set_signature(s: &RedbStore, v: &str) {
+        let tx = s.db.begin_write().unwrap();
+        tx.open_table(META).unwrap().insert("signature", v).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn signature(s: &RedbStore) -> String {
+        let tx = s.db.begin_read().unwrap();
+        let meta = tx.open_table(META).unwrap();
+        meta.get("signature").unwrap().unwrap().value().to_string()
+    }
+
+    /// Time-travel parity (design 3.2): at every past sequence, the history index keeps every DN
+    /// that a scan of that moment matches.
+    #[test]
+    fn history_candidates_keep_every_scan_match_at_past_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        populate(&s);
+        // Values that changed and went away, so the history holds old keys as well as new ones.
+        let alice = Entry::new(DNS[0])
+            .with("uid", &["alice"])
+            .with("cn", &["Jon Smith"])
+            .with("uidNumber", &["1000"]);
+        s.commit(PendingEvent {
+            at_ms: 50_000,
+            actor: "cn=admin".into(),
+            dn: DNS[0].into(),
+            kind: EventKind::Modified,
+            entry: Some(alice),
+            from: None,
+        })
+        .unwrap();
+        s.commit(PendingEvent {
+            at_ms: 60_000,
+            actor: "cn=admin".into(),
+            dn: DNS[1].into(),
+            kind: EventKind::Deleted,
+            entry: None,
+            from: None,
+        })
+        .unwrap();
+        let mut used = 0;
+        for seq in 1..=s.head().unwrap() {
+            let at_seq = s.entries_at(seq).unwrap();
+            for text in FILTERS {
+                let f = talaan_core::domain::filter::parse(text).unwrap();
+                let got: BTreeSet<String> = s
+                    .candidates_at(seq, "dc=x", Scope::Sub, &f)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.dn)
+                    .collect();
+                for e in at_seq.iter().filter(|e| f.matches(e)) {
+                    assert!(got.contains(&e.dn), "{text} at seq {seq} misses {}", e.dn);
+                }
+                let tx = s.db.begin_read().unwrap();
+                let hindex = tx.open_table(HINDEX).unwrap();
+                used += usize::from(s.plan_at(&hindex, &f, Some(seq)).unwrap().is_some());
+            }
+        }
+        assert!(used > 0, "the history index was never used");
+    }
+
+    /// A LAYOUT 3 binary rebuilds a LAYOUT 4 file with the old code, which is not in this tree. This
+    /// checks the half that is here: a stored signature from the old layout is not trusted, the
+    /// index is rebuilt, and the answers are the same. The timing and memory of the old code are in
+    /// the CHANGELOG upgrade note.
+    #[test]
+    fn a_downgraded_signature_rebuilds_to_the_same_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("down.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        set_signature(&s, &format!("3:{}", s.indexed.join(",")));
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert!(signature(&s).starts_with("4:"), "{}", signature(&s));
+        assert_eq!(dump_text(&s), written);
+        assert_index_never_misses(&s);
+    }
+
+    /// A rule-table change with the same LAYOUT rebuilds: a stored fingerprint that differs is stale.
+    #[test]
+    fn a_rule_table_change_forces_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        let current = signature(&s);
+        assert_eq!(
+            current,
+            format!(
+                "4:{}:{}",
+                rules_fingerprint(&s.indexed),
+                s.indexed.join(",")
+            )
+        );
+        set_signature(&s, &format!("4:0000000000000000:{}", s.indexed.join(",")));
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(signature(&s), current);
+        assert_eq!(dump_text(&s), written);
+    }
+
+    /// Secret attributes are never indexed: their index keys would be the stored secret, and an
+    /// index can show which entries hold a value (design 2.5).
+    #[test]
+    fn secret_attributes_cannot_be_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.redb");
+        assert!(RedbStore::open_with(&path, &["uid", "cn"]).is_ok());
+        for bad in ["userPassword", "USERPASSWORD", "userPassword;x"] {
+            let err = RedbStore::open_with(&dir.path().join("bad.redb"), &["uid", bad]);
+            assert!(err.is_err(), "{bad} was accepted");
+        }
+    }
+
+    /// Memory and time of the index rebuild at 50 000 entries. `TALAAN_BENCH_STEP=make` writes
+    /// `rebuild.redb` under TALAAN_BENCH_DIR with this tree's layout; `open` writes a stale
+    /// signature and reopens, which runs the rebuild. Measure the test binary with
+    /// `/usr/bin/time -f %M` (see the CHANGELOG upgrade note).
+    #[test]
+    #[ignore]
+    fn rebuild_memory_bench() {
+        let root = std::env::var_os("TALAAN_BENCH_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set TALAAN_BENCH_DIR");
+        let path = root.join("rebuild.redb");
+        match std::env::var("TALAAN_BENCH_STEP").unwrap().as_str() {
+            "make" => {
+                let s = RedbStore::open(&path).unwrap();
+                let mut batch = Vec::new();
+                for i in 0..50_000u64 {
+                    let dn = format!("uid=u{i},ou=people,dc=x");
+                    let uid = format!("u{i}");
+                    let cn = format!("User {}", i % 5_000);
+                    let num = i.to_string();
+                    let mail = format!("u{}@x", i % 997);
+                    let e = Entry::new(&dn)
+                        .with("objectClass", &["inetOrgPerson"])
+                        .with("uid", &[uid.as_str()])
+                        .with("cn", &[cn.as_str()])
+                        .with("sn", &["Bench"])
+                        .with("mail", &[mail.as_str()])
+                        .with("uidNumber", &[num.as_str()]);
+                    batch.push(PendingEvent {
+                        at_ms: i,
+                        actor: "cn=admin".into(),
+                        dn,
+                        kind: EventKind::Added,
+                        entry: Some(e),
+                        from: None,
+                    });
+                    if batch.len() == 1_000 {
+                        s.commit_batch(std::mem::take(&mut batch)).unwrap();
+                    }
+                }
+                s.commit_batch(batch).unwrap();
+            }
+            "open" => {
+                {
+                    let db = redb::Database::create(&path).unwrap();
+                    let tx = db.begin_write().unwrap();
+                    tx.open_table(META)
+                        .unwrap()
+                        .insert("signature", "stale")
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+                let t = std::time::Instant::now();
+                let s = RedbStore::open(&path).unwrap();
+                println!("rebuild_ms {}", t.elapsed().as_millis());
+                drop(s);
+            }
+            other => panic!("unknown TALAAN_BENCH_STEP {other}"),
+        }
     }
 }
