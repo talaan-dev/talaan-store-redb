@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- LAYOUT 4. The index keys are the canonical form of each value under its attribute's matching rule (talaan-core
+  `matching`), and the query side uses the same form, so the index never returns fewer entries than a scan. The
+  first start of this release rebuilds the index, in one write transaction before the listener opens. The rebuild
+  decodes one entry at a time instead of holding every entry in memory. Stored entries and events are not changed.
+- Depends on talaan-core at a git revision (the matching module is not released yet). Release blocker: the store
+  can be released only after that talaan-core release is published.
 - `compact(before)` is incremental: it scans only the events since the previous compaction (plus the last word
   before it of each DN they touch) and deletes only the removed rows. It no longer rebuilds every table, so the
   present state is not rewritten. It stays one write transaction, with the same answers from `before` on.
