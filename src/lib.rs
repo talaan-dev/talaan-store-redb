@@ -1102,6 +1102,29 @@ mod tests {
         );
     }
 
+    /// A copy made by import (a snapshot install or a replica) keeps the source's seqs, so a seq
+    /// read (a paged search's pinned position) answers the same on both members.
+    #[test]
+    fn imported_copy_keeps_the_source_seqs_for_seq_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arc::new(RedbStore::open(&dir.path().join("a.redb")).unwrap());
+        a.commit(pending("uid=a,dc=x", EventKind::Added, 1, Some("a")))
+            .unwrap();
+        a.commit(pending("uid=b,dc=x", EventKind::Added, 2, Some("b")))
+            .unwrap();
+        a.commit(pending("uid=a,dc=x", EventKind::Modified, 3, Some("c")))
+            .unwrap();
+        a.commit(pending("uid=b,dc=x", EventKind::Deleted, 4, None))
+            .unwrap();
+        a.commit(pending("uid=c,dc=x", EventKind::Added, 5, Some("c")))
+            .unwrap();
+        let log = a.events_after(0, 100).unwrap();
+        let b = Arc::new(RedbStore::open(&dir.path().join("b.redb")).unwrap());
+        batch(&b, log).unwrap();
+        assert_eq!(b.head().unwrap(), a.head().unwrap());
+        assert_same("imported copy", &a, &b, 0);
+    }
+
     /// A replica records its primary's compaction boundary: from then on its own store refuses
     /// time travel below it, as the primary does, and its readable history starts there.
     #[test]
