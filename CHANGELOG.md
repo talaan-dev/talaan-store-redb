@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `RedbStore::compacted_scanned()`: the sequence the last `compact` scanned to (0 if never compacted). It moves
+  only in `compact`, so a caller can cut history in windows and know where the next window starts.
+
 ### Changed
 - `compact(before)` is incremental: it scans only the events since the previous compaction (plus the last word
   before it of each DN they touch) and deletes only the removed rows. It no longer rebuilds every table, so the
