@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan"]
 
 [dependencies]
-talaan-core = { version = "0.4.21", git = "https://github.com/talaan-dev/talaan-core", rev = "15ac1285acbc64724e45b7c31bfd8998a6956321" }
+talaan-core = { version = "0.4.21", git = "https://github.com/talaan-dev/talaan-core", rev = "6541cb250a43c82700548b3d08a27d65a87b86ae" }
 redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

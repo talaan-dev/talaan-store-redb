@@ -65,6 +65,11 @@ fn rules_fingerprint(indexed: &[String]) -> String {
         for p in RULE_PROBES {
             eat(rule.canonical(p).unwrap_or_else(|| "!".into()).as_bytes());
             eat(&[0]);
+            eat(rule
+                .initial_prefix(p)
+                .unwrap_or_else(|| "!".into())
+                .as_bytes());
+            eat(&[0]);
         }
     }
     format!("{h:016x}")
@@ -2246,7 +2251,7 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
     /// index is rebuilt, and the answers are the same. The timing and memory of the old code are in
     /// the CHANGELOG upgrade note.
     #[test]
-    fn a_downgraded_signature_rebuilds_to_the_same_answers() {
+    fn a_layout3_signature_forces_a_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("down.redb");
         let s = RedbStore::open(&path).unwrap();
@@ -2261,6 +2266,8 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
     }
 
     /// A rule-table change with the same LAYOUT rebuilds: a stored fingerprint that differs is stale.
+    /// The fingerprint written here is all zeros, a fake value: this checks that a mismatch rebuilds,
+    /// not that a real core rule change is detected.
     #[test]
     fn a_rule_table_change_forces_a_rebuild() {
         let dir = tempfile::tempdir().unwrap();
@@ -2291,7 +2298,13 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret.redb");
         assert!(RedbStore::open_with(&path, &["uid", "cn"]).is_ok());
-        for bad in ["userPassword", "USERPASSWORD", "userPassword;x"] {
+        for bad in [
+            "userPassword",
+            "USERPASSWORD",
+            "userPassword;x",
+            "2.5.4.35",
+            "OID.userPassword",
+        ] {
             let err = RedbStore::open_with(&dir.path().join("bad.redb"), &["uid", bad]);
             assert!(err.is_err(), "{bad} was accepted");
         }
