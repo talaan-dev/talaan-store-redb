@@ -355,7 +355,7 @@ dependencies = [
 [[package]]
 name = "talaan-core"
 version = "0.4.21"
-source = "git+https://github.com/talaan-dev/talaan-core?rev=15ac1285acbc64724e45b7c31bfd8998a6956321#15ac1285acbc64724e45b7c31bfd8998a6956321"
+source = "git+https://github.com/talaan-dev/talaan-core?rev=6541cb250a43c82700548b3d08a27d65a87b86ae#6541cb250a43c82700548b3d08a27d65a87b86ae"
 dependencies = [
  "argon2",
  "base64",
