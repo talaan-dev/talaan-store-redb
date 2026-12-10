@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `RedbStore::compacted_scanned()`: the sequence the last `compact` scanned to (0 if never compacted). It moves
+  only in `compact`, so a caller can cut history in windows and know where the next window starts.
+
 ### Changed
 - LAYOUT 4. The index keys are the canonical form of each value under its attribute's matching rule (talaan-core
   `matching`), and the query side uses the same form, so the index never returns fewer entries than a scan. The

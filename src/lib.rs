@@ -214,6 +214,13 @@ impl RedbStore {
             .unwrap_or(0))
     }
 
+    /// The sequence `compact` has scanned up to: the last cut, 0 if never compacted. Unlike
+    /// `compacted_before` it moves only in `compact`, never by a raised boundary or a gapped import.
+    pub fn compacted_scanned(&self) -> Result<u64, StoreError> {
+        let tx = self.db.begin_read().map_err(err)?;
+        meta_u64(&tx.open_table(META).map_err(err)?, "compacted_scanned")
+    }
+
     /// Append one imported event inside `tx` (see `import`): strictly after the last one, a gap
     /// recorded as a compaction boundary.
     fn import_in(&self, tx: &WriteTransaction, ev: &DirectoryEvent) -> Result<(), StoreError> {
@@ -1550,13 +1557,6 @@ mod tests {
         }
     }
 
-    impl RedbStore {
-        fn compacted_scanned(&self) -> u64 {
-            let tx = self.db.begin_read().unwrap();
-            meta_u64(&tx.open_table(META).unwrap(), "compacted_scanned").unwrap()
-        }
-    }
-
     /// Every row of every table except META: the exact derived state, byte for byte.
     fn dump(s: &RedbStore) -> Vec<(String, Vec<u8>)> {
         let tx = s.db.begin_read().unwrap();
@@ -1664,8 +1664,8 @@ mod tests {
     fn assert_same(what: &str, a: &RedbStore, b: &RedbStore, before: u64) {
         assert_eq!(dump(a), dump(b), "{what}: derived rows differ");
         assert_eq!(
-            a.compacted_scanned(),
-            b.compacted_scanned(),
+            a.compacted_scanned().unwrap(),
+            b.compacted_scanned().unwrap(),
             "{what}: scan point"
         );
         assert_eq!(
@@ -1842,6 +1842,101 @@ mod tests {
             8,
             "the boundary only rises"
         );
+    }
+
+    /// S1: a chain of windows (what the cluster's leader issues, one `Compact` each) leaves the
+    /// same rows and answers as one cut at the chain's last value, and `compacted_scanned`
+    /// follows every window.
+    #[test]
+    fn a_chain_of_windows_equals_one_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        for h in 0..20u64 {
+            let seed = 0xC0A7_0000 + h;
+            let evs = random_history(seed, 30 + (h as usize * 11) % 100);
+            let head = evs.len() as u64;
+            let mut rng = Rng(seed ^ 0x51DE);
+            let target = 1 + rng.pick(head + 1);
+            let chained = store_with(&dir, &format!("chain{h}.redb"), &evs);
+            while chained.compacted_scanned().unwrap() < target {
+                let at = chained.compacted_scanned().unwrap();
+                let cut = (at + 1 + rng.pick(7)).min(target);
+                chained.compact(cut).unwrap();
+                assert_eq!(
+                    chained.compacted_scanned().unwrap(),
+                    cut,
+                    "seed {seed:#x}: the scan point follows the window"
+                );
+            }
+            let single = store_with(&dir, &format!("single{h}.redb"), &evs);
+            single.compact(target).unwrap();
+            assert_same(
+                &format!("seed {seed:#x}, windows to {target}"),
+                &single,
+                &chained,
+                target,
+            );
+        }
+    }
+
+    /// S2: `compacted_scanned` is the last cut, a no-op leaves it alone, and it survives reopen.
+    #[test]
+    fn compacted_scanned_is_the_last_cut_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(31, 50);
+        let s = store_with(&dir, "scan.redb", &evs);
+        assert_eq!(s.compacted_scanned().unwrap(), 0, "never compacted");
+        s.compact(20).unwrap();
+        assert_eq!(s.compacted_scanned().unwrap(), 20);
+        s.compact(10).unwrap();
+        assert_eq!(
+            s.compacted_scanned().unwrap(),
+            20,
+            "an earlier cut is a no-op"
+        );
+        s.raise_compacted_before(35).unwrap();
+        assert_eq!(
+            s.compacted_scanned().unwrap(),
+            20,
+            "a raised boundary is not a scan"
+        );
+        drop(s);
+        let reopened = RedbStore::open(&dir.path().join("scan.redb")).unwrap();
+        assert_eq!(reopened.compacted_scanned().unwrap(), 20, "after reopen");
+    }
+
+    /// S4: a copy of a compacted store, imported from its kept rows (the gaps make the import
+    /// raise the boundary), is brought to the same scan point and boundary by steps of compact.
+    #[test]
+    fn imported_gaps_then_steps_reach_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(47, 80);
+        let cut = 40;
+        let source = store_with(&dir, "src.redb", &evs);
+        source.compact(cut).unwrap();
+        let kept = source.events_after(0, usize::MAX).unwrap();
+        assert!(
+            kept.windows(2).any(|w| w[1].seq > w[0].seq + 1),
+            "the kept rows have gaps"
+        );
+        let copy = RedbStore::open(&dir.path().join("copy.redb")).unwrap();
+        copy.import_batch(&kept).unwrap();
+        assert!(
+            copy.compacted_before().unwrap() <= cut,
+            "the import's gap is below the cut"
+        );
+        assert_eq!(copy.compacted_scanned().unwrap(), 0);
+        let mut at = 0;
+        while at < cut {
+            at = (at + 3).min(cut);
+            copy.compact(at).unwrap();
+            assert_eq!(copy.compacted_scanned().unwrap(), at, "a step's scan point");
+        }
+        assert_eq!(
+            copy.compacted_before().unwrap(),
+            cut,
+            "steps end at the cut"
+        );
+        assert_eq!(dump(&copy), dump(&source), "the same rows");
     }
 
     /// Timing, not a correctness check. Builds a 200k-event store (20k DNs, mostly modifies,
