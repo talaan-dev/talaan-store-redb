@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-12
+
 ### Added
 - `RedbStore::compacted_scanned()`: the sequence the last `compact` scanned to (0 if never compacted). It moves
   only in `compact`, so a caller can cut history in windows and know where the next window starts.
@@ -17,8 +19,7 @@ All notable changes to this project are documented here. The format follows
   decodes one entry at a time instead of holding every entry in memory. Stored entries and events are not changed.
 - Upgrade: the first start rebuilds the index. Measured once each on WSL, on a 50 000-entry store (142 MB file): the streamed rebuild took 34.4 s with a peak RSS of 204 MB; the LAYOUT 3 rebuild (the path a rollback takes) took 27.0 s with a peak RSS of 305 MB, above the 256 MiB limit in the design. A rollback therefore rebuilds with the old code past the memory gate; plan for it, or roll back to a file written by LAYOUT 3 instead.
 - The index signature includes a fingerprint of the matching rules, so a talaan-core rule change rebuilds the index even when LAYOUT is unchanged. The fingerprint samples each rule on a fixed set of probe values (canonical and prefix forms), so a change those probes do not show is not caught. `open_with` rejects secret attributes (`userPassword` and its options) as index attributes.
-- Depends on talaan-core at a git revision (the matching module is not released yet). Release blocker: the store
-  can be released only after that talaan-core release is published.
+- Depends on talaan-core 0.4.23, which provides the matching module. Ship the two together: the index keys follow its matching rules.
 - `compact(before)` is incremental: it scans only the events since the previous compaction (plus the last word
   before it of each DN they touch) and deletes only the removed rows. It no longer rebuilds every table, so the
   present state is not rewritten. It stays one write transaction, with the same answers from `before` on.
@@ -33,6 +34,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - `compact(before)` with `before` above head + 1 is clamped to head + 1. Before, the boundary could be set past the
   log, and events appended later below it were refused.
+
+### Security
+- Updated serde_json to 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ## [0.4.3] - 2026-12-04
 
