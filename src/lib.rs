@@ -132,7 +132,8 @@ impl Budget {
         }
     }
 
-    /// Reads the clock now: true once the deadline has passed.
+    /// Reads the clock now: true once the deadline has passed. In tests an armed
+    /// `CLOCK_CHECKS_LEFT` counts every call, deadline or not.
     fn expired(&self) -> bool {
         #[cfg(test)]
         let forced = CLOCK_CHECKS_LEFT.with(|c| match c.get() {
@@ -1405,7 +1406,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        arm(1);
+        // Two entry checks (candidates_at, then the entries_at fallback) pass; only the
+        // fallback's row-256 check can trip, so a missing row check leaves this Some.
+        arm(2);
         assert!(
             EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &Filter::Undefined, far)
                 .unwrap()
