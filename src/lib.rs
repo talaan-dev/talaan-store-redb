@@ -16,6 +16,7 @@ use redb::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Instant;
 use talaan_core::domain::{
     dn::{self, Scope},
     event::replay,
@@ -103,6 +104,70 @@ pub struct RedbStore {
 
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
+}
+
+/// A read checks its deadline this often (in index rows, log rows or DNs), so the clock costs little.
+const DEADLINE_EVERY: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the clock checks left before a far-future deadline counts as passed.
+    static CLOCK_CHECKS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The deadline of one read. It is checked on entry and then every `DEADLINE_EVERY` steps. Once
+/// it has passed, `cut` stays set, so every later step reports it and the read stops.
+struct Budget {
+    deadline: Option<Instant>,
+    steps: std::cell::Cell<usize>,
+    cut: std::cell::Cell<bool>,
+}
+
+impl Budget {
+    fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            steps: std::cell::Cell::new(0),
+            cut: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Reads the clock now: true once the deadline has passed. In tests an armed
+    /// `CLOCK_CHECKS_LEFT` counts every call, deadline or not.
+    fn expired(&self) -> bool {
+        #[cfg(test)]
+        let forced = CLOCK_CHECKS_LEFT.with(|c| match c.get() {
+            Some(0) => true,
+            Some(n) => {
+                c.set(Some(n - 1));
+                false
+            }
+            None => false,
+        });
+        #[cfg(not(test))]
+        let forced = false;
+        if forced || self.deadline.is_some_and(|d| Instant::now() > d) {
+            self.cut.set(true);
+        }
+        self.cut.get()
+    }
+
+    /// One step of work: true once the read has been cut short.
+    fn step(&self) -> bool {
+        if self.cut.get() {
+            return true;
+        }
+        if self.deadline.is_none() {
+            return false;
+        }
+        let n = self.steps.get() + 1;
+        self.steps.set(n);
+        n.is_multiple_of(DEADLINE_EVERY) && self.expired()
+    }
+
+    fn is_cut(&self) -> bool {
+        self.cut.get()
+    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, StoreError> {
@@ -523,7 +588,7 @@ impl RedbStore {
         index: &impl ReadableTable<&'static str, ()>,
         f: &Filter,
     ) -> Result<Option<BTreeSet<String>>, StoreError> {
-        self.plan_at(index, f, None)
+        self.plan_at(index, f, None, &Budget::new(None))
     }
 
     /// `at`: plan against the historical index, keeping DNs that held the value at or before
@@ -533,6 +598,7 @@ impl RedbStore {
         index: &impl ReadableTable<&'static str, ()>,
         f: &Filter,
         at: Option<u64>,
+        budget: &Budget,
     ) -> Result<Option<BTreeSet<String>>, StoreError> {
         let indexed = |a: &str| self.indexed.iter().any(|x| x.eq_ignore_ascii_case(a));
         let scan =
@@ -542,6 +608,10 @@ impl RedbStore {
                     .range(prefix.as_str()..prefix_end(&prefix).as_str())
                     .map_err(err)?
                 {
+                    // Cut short: the caller sees the latched cut and drops this partial plan.
+                    if budget.step() {
+                        break;
+                    }
                     let (k, _) = r.map_err(err)?;
                     let mut parts = k.value().splitn(3, '\0');
                     let (_, value, rest) = (
@@ -596,7 +666,7 @@ impl RedbStore {
                 let mut acc: Option<BTreeSet<String>> = None;
                 for pass_class in [false, true] {
                     for f in fs.iter().filter(|f| is_class(f) == pass_class) {
-                        if let Some(s) = self.plan_at(index, f, at)? {
+                        if let Some(s) = self.plan_at(index, f, at, budget)? {
                             acc = Some(match acc {
                                 None => s,
                                 Some(a) => a.intersection(&s).cloned().collect(),
@@ -612,7 +682,7 @@ impl RedbStore {
             Filter::Or(fs) => {
                 let mut acc = BTreeSet::new();
                 for f in fs {
-                    match self.plan_at(index, f, at)? {
+                    match self.plan_at(index, f, at, budget)? {
                         Some(s) => acc.extend(s),
                         None => return Ok(None),
                     }
@@ -663,6 +733,107 @@ impl RedbStore {
             .map_err(err)?
             .map(|v| decode(v.value()))
             .transpose()
+    }
+    /// `candidates_at`, cut short (`Ok(None)`) once `deadline` has passed; checked as it reads.
+    fn candidates_at_inner(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.check_not_compacted(seq)?;
+        let budget = Budget::new(deadline);
+        if budget.expired() {
+            return Ok(None);
+        }
+        let tx = self.db.begin_read().map_err(err)?;
+        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+        let events = tx.open_table(EVENTS).map_err(err)?;
+        if scope == Scope::Base {
+            return Ok(Some(
+                self.state_at(&dn_events, &events, base, seq)?
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        let hindex = tx.open_table(HINDEX).map_err(err)?;
+        let plan = self.plan_at(&hindex, filter, Some(seq), &budget)?;
+        if budget.is_cut() {
+            return Ok(None);
+        }
+        match plan {
+            Some(dns) => {
+                let mut out = Vec::new();
+                for d in dns.iter().filter(|d| dn::in_scope(d, base, scope)) {
+                    if budget.step() {
+                        return Ok(None);
+                    }
+                    out.extend(self.state_at(&dn_events, &events, d, seq)?);
+                }
+                Ok(Some(out))
+            }
+            None => {
+                drop((dn_events, events, hindex, tx));
+                Ok(self.entries_at_inner(seq, &budget)?.map(|all| {
+                    all.into_iter()
+                        .filter(|e| {
+                            dn::normalize(&e.dn).is_ok_and(|d| dn::in_scope(&d, base, scope))
+                        })
+                        .collect()
+                }))
+            }
+        }
+    }
+
+    /// `entries_at`, cut short (`Ok(None)`) once the budget's deadline has passed; checked as it replays.
+    fn entries_at_inner(
+        &self,
+        seq: u64,
+        budget: &Budget,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.check_not_compacted(seq)?;
+        if budget.expired() {
+            return Ok(None);
+        }
+        // For each DN, its last event at or before `seq` decides whether and how it existed.
+        let tx = self.db.begin_read().map_err(err)?;
+        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+        let events = tx.open_table(EVENTS).map_err(err)?;
+        let mut out = Vec::new();
+        let mut current: Option<(String, u64)> = None;
+        let flush = |cur: Option<(String, u64)>, out: &mut Vec<Entry>| -> Result<(), StoreError> {
+            if let Some((d, s)) = cur
+                && let Some(ev) = self.event(&events, s)?
+                && ev.dn == d
+                && let Some(e) = ev.entry
+            {
+                out.push(e);
+            }
+            Ok(())
+        };
+        for r in dn_events.iter().map_err(err)? {
+            if budget.step() {
+                return Ok(None);
+            }
+            let (k, _) = r.map_err(err)?;
+            let (d, s) = k
+                .value()
+                .rsplit_once('\0')
+                .ok_or_else(|| err("bad dn_events key"))?;
+            let s: u64 = s.parse().map_err(err)?;
+            if current.as_ref().is_some_and(|(cd, _)| cd != d) {
+                flush(current.take(), &mut out)?;
+            }
+            if s <= seq {
+                current = Some((d.to_string(), s));
+            } else if current.as_ref().is_none_or(|(cd, _)| cd != d) {
+                current = None;
+            }
+        }
+        flush(current, &mut out)?;
+        Ok(Some(out))
     }
 }
 
@@ -885,72 +1056,32 @@ impl EntryStore for RedbStore {
         scope: Scope,
         filter: &Filter,
     ) -> Result<Vec<Entry>, StoreError> {
-        self.check_not_compacted(seq)?;
-        let tx = self.db.begin_read().map_err(err)?;
-        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
-        let events = tx.open_table(EVENTS).map_err(err)?;
-        if scope == Scope::Base {
-            return Ok(self
-                .state_at(&dn_events, &events, base, seq)?
-                .into_iter()
-                .collect());
-        }
-        let hindex = tx.open_table(HINDEX).map_err(err)?;
-        match self.plan_at(&hindex, filter, Some(seq))? {
-            Some(dns) => {
-                let mut out = Vec::new();
-                for d in dns.iter().filter(|d| dn::in_scope(d, base, scope)) {
-                    out.extend(self.state_at(&dn_events, &events, d, seq)?);
-                }
-                Ok(out)
-            }
-            None => {
-                drop((dn_events, events, hindex, tx));
-                Ok(self
-                    .entries_at(seq)?
-                    .into_iter()
-                    .filter(|e| dn::normalize(&e.dn).is_ok_and(|d| dn::in_scope(&d, base, scope)))
-                    .collect())
-            }
-        }
+        self.candidates_at_inner(seq, base, scope, filter, None)?
+            .ok_or_else(|| err("replay cut short without a deadline"))
+    }
+
+    fn candidates_at_until(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.candidates_at_inner(seq, base, scope, filter, deadline)
     }
 
     fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError> {
-        self.check_not_compacted(seq)?;
-        // For each DN, its last event at or before `seq` decides whether and how it existed.
-        let tx = self.db.begin_read().map_err(err)?;
-        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
-        let events = tx.open_table(EVENTS).map_err(err)?;
-        let mut out = Vec::new();
-        let mut current: Option<(String, u64)> = None;
-        let flush = |cur: Option<(String, u64)>, out: &mut Vec<Entry>| -> Result<(), StoreError> {
-            if let Some((d, s)) = cur
-                && let Some(ev) = self.event(&events, s)?
-                && ev.dn == d
-                && let Some(e) = ev.entry
-            {
-                out.push(e);
-            }
-            Ok(())
-        };
-        for r in dn_events.iter().map_err(err)? {
-            let (k, _) = r.map_err(err)?;
-            let (d, s) = k
-                .value()
-                .rsplit_once('\0')
-                .ok_or_else(|| err("bad dn_events key"))?;
-            let s: u64 = s.parse().map_err(err)?;
-            if current.as_ref().is_some_and(|(cd, _)| cd != d) {
-                flush(current.take(), &mut out)?;
-            }
-            if s <= seq {
-                current = Some((d.to_string(), s));
-            } else if current.as_ref().is_none_or(|(cd, _)| cd != d) {
-                current = None;
-            }
-        }
-        flush(current, &mut out)?;
-        Ok(out)
+        self.entries_at_inner(seq, &Budget::new(None))?
+            .ok_or_else(|| err("replay cut short without a deadline"))
+    }
+
+    fn entries_at_until(
+        &self,
+        seq: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.entries_at_inner(seq, &Budget::new(deadline))
     }
 
     fn history(&self, target: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
@@ -1192,6 +1323,121 @@ mod tests {
         batch(&b, log).unwrap();
         assert_eq!(b.head().unwrap(), a.head().unwrap());
         assert_same("imported copy", &a, &b, 0);
+    }
+
+    /// An as-of replay gives up once its deadline has passed, and runs to the end without one.
+    #[test]
+    fn an_as_of_replay_gives_up_at_its_deadline() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        for i in 0..600u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("m"),
+            ))
+            .unwrap();
+        }
+        let head = s.head().unwrap();
+        let passed = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(
+            EntryStore::entries_at_until(&s, head, Some(passed))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            EntryStore::candidates_at_until(
+                &s,
+                head,
+                "dc=x",
+                Scope::Sub,
+                &Filter::Undefined,
+                Some(passed)
+            )
+            .unwrap()
+            .is_none()
+        );
+        let ahead = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            EntryStore::entries_at_until(&s, head, ahead)
+                .unwrap()
+                .unwrap(),
+            s.entries_at(head).unwrap()
+        );
+        assert_eq!(
+            EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &Filter::Undefined, None)
+                .unwrap()
+                .unwrap(),
+            s.candidates_at(head, "dc=x", Scope::Sub, &Filter::Undefined)
+                .unwrap()
+        );
+        assert_eq!(s.entries_at(head).unwrap().len(), 600);
+    }
+
+    /// Every read path checks its deadline on entry and then every 256 steps. With the test clock
+    /// armed to trip at its second check, each path stops at row 256 of a 600-row replay.
+    #[test]
+    fn every_read_path_stops_at_its_first_step_check() {
+        fn arm(n: usize) {
+            CLOCK_CHECKS_LEFT.with(|c| c.set(Some(n)));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open_with(&dir.path().join("t.redb"), &["mail"]).unwrap();
+        for i in 0..600u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("m"),
+            ))
+            .unwrap();
+        }
+        let head = s.head().unwrap();
+        // A far-future deadline: only the armed clock can trip it.
+        let far = Some(Instant::now() + std::time::Duration::from_secs(3600));
+        let by_mail = Filter::Equal("mail".into(), "m".into());
+        // Entry check passes (1 left), the check at row 256 trips.
+        arm(1);
+        assert!(
+            EntryStore::entries_at_until(&s, head, far)
+                .unwrap()
+                .is_none()
+        );
+        // Two entry checks (candidates_at, then the entries_at fallback) pass; only the
+        // fallback's row-256 check can trip, so a missing row check leaves this Some.
+        arm(2);
+        assert!(
+            EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &Filter::Undefined, far)
+                .unwrap()
+                .is_none(),
+            "replay fallback"
+        );
+        arm(1);
+        assert!(
+            EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &by_mail, far)
+                .unwrap()
+                .is_none(),
+            "index plan"
+        );
+        // Not armed: the same reads complete, and match the reads without a deadline.
+        CLOCK_CHECKS_LEFT.with(|c| c.set(None));
+        assert_eq!(
+            EntryStore::entries_at_until(&s, head, far)
+                .unwrap()
+                .unwrap()
+                .len(),
+            600
+        );
+        assert_eq!(
+            EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &by_mail, far)
+                .unwrap()
+                .unwrap()
+                .len(),
+            600
+        );
     }
 
     /// A replica records its primary's compaction boundary: from then on its own store refuses
@@ -2358,7 +2604,11 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
                 }
                 let tx = s.db.begin_read().unwrap();
                 let hindex = tx.open_table(HINDEX).unwrap();
-                used += usize::from(s.plan_at(&hindex, &f, Some(seq)).unwrap().is_some());
+                used += usize::from(
+                    s.plan_at(&hindex, &f, Some(seq), &Budget::new(None))
+                        .unwrap()
+                        .is_some(),
+                );
             }
         }
         assert!(used > 0, "the history index was never used");
