@@ -9,7 +9,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - An as-of read (`candidates_at`, `entries_at`) stops once its deadline has passed while it replays the log, not only
   after the replay has finished. The new `candidates_at_until` and `entries_at_until` take the deadline and return
-  `None` when the replay was cut short. Needs talaan-core with those methods (the next talaan-core release).
+  `None` when the replay was cut short. Requires talaan-core 0.4.24 or later, which provides those methods.
 
 ## [0.4.4] - 2026-12-12
 
