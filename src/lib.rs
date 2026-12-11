@@ -20,6 +20,7 @@ use talaan_core::domain::{
     dn::{self, Scope},
     event::replay,
     filter::Filter,
+    matching::{self, Rule},
 };
 use talaan_core::{DirectoryEvent, Entry, EntryStore, PendingEvent, StoreError};
 
@@ -32,7 +33,47 @@ const HINDEX: TableDefinition<&str, ()> = TableDefinition::new("hindex");
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 
 /// Bumped whenever the index layout changes; a mismatch triggers a rebuild on open.
-const LAYOUT: &str = "3";
+const LAYOUT: &str = "4";
+
+/// Values whose canonical forms fix what a matching rule does; see `rules_fingerprint`.
+const RULE_PROBES: &[&str] = &[
+    "Alice  Smith",
+    " 0100 ",
+    "+1000",
+    "-5",
+    "uid=A, dc=X",
+    "20261205120000Z",
+    "20261205120000.5+0100",
+    "ÄÖß",
+    "#'101'B",
+];
+
+/// What each indexed attribute's rule does to the probes. Index keys are those canonical forms,
+/// so a core rule change must rebuild the index even when LAYOUT is unchanged.
+fn rules_fingerprint(indexed: &[String]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for a in indexed {
+        let rule = matching::rules_for(a);
+        eat(a.as_bytes());
+        eat(&[u8::from(rule.is_text())]);
+        for p in RULE_PROBES {
+            eat(rule.canonical(p).unwrap_or_else(|| "!".into()).as_bytes());
+            eat(&[0]);
+            eat(rule
+                .initial_prefix(p)
+                .unwrap_or_else(|| "!".into())
+                .as_bytes());
+            eat(&[0]);
+        }
+    }
+    format!("{h:016x}")
+}
 
 /// Attributes indexed by default: what directory clients search on.
 pub const DEFAULT_INDEXED: &[&str] = &[
@@ -68,8 +109,15 @@ fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, StoreError> {
     serde_json::from_slice(b).map_err(err)
 }
 
-fn index_key(attr: &str, value: &str, dn: &str) -> String {
-    format!("{attr}\0{}\0{dn}", value.trim().to_ascii_lowercase())
+/// The index key of one value: its canonical form under the attribute's matching rule. A value
+/// that is not valid for the rule is keyed by its folded text under a `!` prefix that no
+/// canonical form starts with, so `(attr=*)` still finds it. Such a key can only add candidates;
+/// the filter is checked again after the lookup.
+fn index_key(rule: Rule, attr: &str, value: &str, dn: &str) -> String {
+    let v = rule
+        .canonical(value)
+        .unwrap_or_else(|| format!("!{}", value.to_lowercase()));
+    format!("{attr}\0{v}\0{dn}")
 }
 
 fn dn_event_key(dn: &str, seq: u64) -> String {
@@ -110,6 +158,14 @@ impl RedbStore {
     /// Open with a custom list of indexed attributes. Indexes are rebuilt when the list or
     /// the layout changed since the file was last opened.
     pub fn open_with(path: &Path, indexed: &[&str]) -> Result<Self, StoreError> {
+        if let Some(a) = indexed
+            .iter()
+            .find(|a| talaan_core::domain::entry::is_secret(a))
+        {
+            return Err(StoreError(format!(
+                "{a} holds secrets and can't be indexed"
+            )));
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
@@ -118,7 +174,11 @@ impl RedbStore {
         indexed.sort();
         indexed.dedup();
         let store = Self { db, indexed };
-        let signature = format!("{LAYOUT}:{}", store.indexed.join(","));
+        let signature = format!(
+            "{LAYOUT}:{}:{}",
+            rules_fingerprint(&store.indexed),
+            store.indexed.join(",")
+        );
         let tx = store.db.begin_write().map_err(err)?;
         let current = {
             tx.open_table(ENTRIES).map_err(err)?;
@@ -152,6 +212,13 @@ impl RedbStore {
             .map_err(err)?
             .and_then(|v| v.value().parse().ok())
             .unwrap_or(0))
+    }
+
+    /// The sequence `compact` has scanned up to: the last cut, 0 if never compacted. Unlike
+    /// `compacted_before` it moves only in `compact`, never by a raised boundary or a gapped import.
+    pub fn compacted_scanned(&self) -> Result<u64, StoreError> {
+        let tx = self.db.begin_read().map_err(err)?;
+        meta_u64(&tx.open_table(META).map_err(err)?, "compacted_scanned")
     }
 
     /// Append one imported event inside `tx` (see `import`): strictly after the last one, a gap
@@ -327,22 +394,16 @@ impl RedbStore {
         tx.delete_table(INDEX).map_err(err)?;
         tx.delete_table(DN_EVENTS).map_err(err)?;
         tx.delete_table(HINDEX).map_err(err)?;
-        let entries: Vec<(String, Entry)> = {
-            let t = tx.open_table(ENTRIES).map_err(err)?;
-            t.iter()
-                .map_err(err)?
-                .map(|r| {
-                    r.map_err(err)
-                        .and_then(|(k, v)| Ok((k.value().to_string(), decode(v.value())?)))
-                })
-                .collect::<Result<_, _>>()?
-        };
+        let entries = tx.open_table(ENTRIES).map_err(err)?;
         let mut tree = tx.open_table(TREE).map_err(err)?;
         let mut index = tx.open_table(INDEX).map_err(err)?;
-        for (d, e) in &entries {
-            tree.insert(dn::tree_key(d).as_str(), d.as_str())
-                .map_err(err)?;
-            self.index_entry(&mut index, d, e, true)?;
+        // Streamed: one entry is decoded at a time, so memory does not grow with the directory.
+        for r in entries.iter().map_err(err)? {
+            let (k, v) = r.map_err(err)?;
+            let d = k.value();
+            let e: Entry = decode(v.value())?;
+            tree.insert(dn::tree_key(d).as_str(), d).map_err(err)?;
+            self.index_entry(&mut index, d, &e, true)?;
         }
         let mut dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
         let mut hindex = tx.open_table(HINDEX).map_err(err)?;
@@ -374,8 +435,9 @@ impl RedbStore {
             if !self.indexed.iter().any(|x| x == attr) {
                 continue;
             }
+            let rule = matching::rules_for(attr);
             for v in &a.values {
-                let k = index_key(attr, v, d);
+                let k = index_key(rule, attr, v, d);
                 if add {
                     index.insert(k.as_str(), ()).map_err(err)?;
                 } else {
@@ -397,8 +459,9 @@ impl RedbStore {
         let Some(e) = &ev.entry else { return Ok(()) };
         for (attr, a) in &e.attrs {
             if self.indexed.iter().any(|x| x == attr) {
+                let rule = matching::rules_for(attr);
                 for v in &a.values {
-                    let k = format!("{}\0{:020}", index_key(attr, v, &ev.dn), ev.seq);
+                    let k = format!("{}\0{:020}", index_key(rule, attr, v, &ev.dn), ev.seq);
                     if add {
                         hindex.insert(k.as_str(), ()).map_err(err)?;
                     } else {
@@ -501,20 +564,26 @@ impl RedbStore {
             };
         Ok(match f {
             Filter::Equal(a, v) if indexed(a) => {
+                // An assertion the rule cannot read is Undefined: scan, and let the filter decide.
+                let rule = matching::rules_for(a);
+                let Some(want) = rule.canonical(v) else {
+                    return Ok(None);
+                };
                 let a = a.to_ascii_lowercase();
-                Some(scan(
-                    format!("{a}\0{}\0", v.trim().to_ascii_lowercase()),
-                    &|_| true,
-                )?)
+                Some(scan(format!("{a}\0{want}\0"), &|_| true)?)
             }
+            // Only text rules have an index prefix. The others (DN, integer, time) are scanned.
             Filter::Substring {
                 attr,
                 initial: Some(i),
                 ..
-            } if indexed(attr) && !i.is_empty() => {
+            } if indexed(attr) && !i.is_empty() && matching::rules_for(attr).is_text() => {
+                let rule = matching::rules_for(attr);
                 let a = attr.to_ascii_lowercase();
-                let i = i.to_ascii_lowercase();
-                Some(scan(format!("{a}\0{i}"), &|v| v.starts_with(&i))?)
+                let prefix = rule.initial_prefix(i).unwrap_or_default();
+                Some(scan(format!("{a}\0{prefix}"), &|v| {
+                    v.starts_with(prefix.as_str())
+                })?)
             }
             Filter::Present(a) if indexed(a) && !a.eq_ignore_ascii_case("objectclass") => {
                 let a = a.to_ascii_lowercase();
@@ -1511,13 +1580,6 @@ mod tests {
         }
     }
 
-    impl RedbStore {
-        fn compacted_scanned(&self) -> u64 {
-            let tx = self.db.begin_read().unwrap();
-            meta_u64(&tx.open_table(META).unwrap(), "compacted_scanned").unwrap()
-        }
-    }
-
     /// Every row of every table except META: the exact derived state, byte for byte.
     fn dump(s: &RedbStore) -> Vec<(String, Vec<u8>)> {
         let tx = s.db.begin_read().unwrap();
@@ -1625,8 +1687,8 @@ mod tests {
     fn assert_same(what: &str, a: &RedbStore, b: &RedbStore, before: u64) {
         assert_eq!(dump(a), dump(b), "{what}: derived rows differ");
         assert_eq!(
-            a.compacted_scanned(),
-            b.compacted_scanned(),
+            a.compacted_scanned().unwrap(),
+            b.compacted_scanned().unwrap(),
             "{what}: scan point"
         );
         assert_eq!(
@@ -1805,6 +1867,101 @@ mod tests {
         );
     }
 
+    /// S1: a chain of windows (what the cluster's leader issues, one `Compact` each) leaves the
+    /// same rows and answers as one cut at the chain's last value, and `compacted_scanned`
+    /// follows every window.
+    #[test]
+    fn a_chain_of_windows_equals_one_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        for h in 0..20u64 {
+            let seed = 0xC0A7_0000 + h;
+            let evs = random_history(seed, 30 + (h as usize * 11) % 100);
+            let head = evs.len() as u64;
+            let mut rng = Rng(seed ^ 0x51DE);
+            let target = 1 + rng.pick(head + 1);
+            let chained = store_with(&dir, &format!("chain{h}.redb"), &evs);
+            while chained.compacted_scanned().unwrap() < target {
+                let at = chained.compacted_scanned().unwrap();
+                let cut = (at + 1 + rng.pick(7)).min(target);
+                chained.compact(cut).unwrap();
+                assert_eq!(
+                    chained.compacted_scanned().unwrap(),
+                    cut,
+                    "seed {seed:#x}: the scan point follows the window"
+                );
+            }
+            let single = store_with(&dir, &format!("single{h}.redb"), &evs);
+            single.compact(target).unwrap();
+            assert_same(
+                &format!("seed {seed:#x}, windows to {target}"),
+                &single,
+                &chained,
+                target,
+            );
+        }
+    }
+
+    /// S2: `compacted_scanned` is the last cut, a no-op leaves it alone, and it survives reopen.
+    #[test]
+    fn compacted_scanned_is_the_last_cut_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(31, 50);
+        let s = store_with(&dir, "scan.redb", &evs);
+        assert_eq!(s.compacted_scanned().unwrap(), 0, "never compacted");
+        s.compact(20).unwrap();
+        assert_eq!(s.compacted_scanned().unwrap(), 20);
+        s.compact(10).unwrap();
+        assert_eq!(
+            s.compacted_scanned().unwrap(),
+            20,
+            "an earlier cut is a no-op"
+        );
+        s.raise_compacted_before(35).unwrap();
+        assert_eq!(
+            s.compacted_scanned().unwrap(),
+            20,
+            "a raised boundary is not a scan"
+        );
+        drop(s);
+        let reopened = RedbStore::open(&dir.path().join("scan.redb")).unwrap();
+        assert_eq!(reopened.compacted_scanned().unwrap(), 20, "after reopen");
+    }
+
+    /// S4: a copy of a compacted store, imported from its kept rows (the gaps make the import
+    /// raise the boundary), is brought to the same scan point and boundary by steps of compact.
+    #[test]
+    fn imported_gaps_then_steps_reach_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let evs = random_history(47, 80);
+        let cut = 40;
+        let source = store_with(&dir, "src.redb", &evs);
+        source.compact(cut).unwrap();
+        let kept = source.events_after(0, usize::MAX).unwrap();
+        assert!(
+            kept.windows(2).any(|w| w[1].seq > w[0].seq + 1),
+            "the kept rows have gaps"
+        );
+        let copy = RedbStore::open(&dir.path().join("copy.redb")).unwrap();
+        copy.import_batch(&kept).unwrap();
+        assert!(
+            copy.compacted_before().unwrap() <= cut,
+            "the import's gap is below the cut"
+        );
+        assert_eq!(copy.compacted_scanned().unwrap(), 0);
+        let mut at = 0;
+        while at < cut {
+            at = (at + 3).min(cut);
+            copy.compact(at).unwrap();
+            assert_eq!(copy.compacted_scanned().unwrap(), at, "a step's scan point");
+        }
+        assert_eq!(
+            copy.compacted_before().unwrap(),
+            cut,
+            "steps end at the cut"
+        );
+        assert_eq!(dump(&copy), dump(&source), "the same rows");
+    }
+
     /// Timing, not a correctness check. Builds a 200k-event store (20k DNs, mostly modifies,
     /// some adds, deletes and moves), copies it, then times the 0.4.3 algorithm and the
     /// incremental one on identical copies: a first compaction at 90% of the head, then a
@@ -1879,5 +2036,456 @@ mod tests {
             old.events_after(0, usize::MAX).unwrap().len(),
             new.events_after(0, usize::MAX).unwrap().len()
         );
+    }
+
+    /// The stored bytes (ENTRIES and EVENTS) for a fixed history, captured before the matching
+    /// change: matching changes index keys, never what is stored (design 3.3).
+    fn stored_bytes(s: &RedbStore) -> String {
+        let tx = s.db.begin_read().unwrap();
+        let mut out = String::new();
+        for r in tx.open_table(ENTRIES).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out += &format!("E {} {}\n", k.value(), String::from_utf8_lossy(v.value()));
+        }
+        for r in tx.open_table(EVENTS).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out += &format!("V {} {}\n", k.value(), String::from_utf8_lossy(v.value()));
+        }
+        out
+    }
+
+    const STORED_GOLDEN: &str = r#"E uid=a,dc=x {"dn":"uid=a,dc=x","attrs":{"mail":{"name":"mail","values":["ärger"]},"objectclass":{"name":"objectClass","values":["person"]}}}
+E uid=b,dc=x {"dn":"uid=b,dc=x","attrs":{"mail":{"name":"mail","values":[" 01000  x "]},"objectclass":{"name":"objectClass","values":["person"]}}}
+V 1 {"seq":1,"at_ms":1,"actor":"cn=admin","dn":"uid=a,dc=x","kind":"added","entry":{"dn":"uid=a,dc=x","attrs":{"mail":{"name":"mail","values":["Ärger 1000"]},"objectclass":{"name":"objectClass","values":["person"]}}}}
+V 2 {"seq":2,"at_ms":2,"actor":"cn=admin","dn":"uid=b,dc=x","kind":"added","entry":{"dn":"uid=b,dc=x","attrs":{"mail":{"name":"mail","values":[" 01000  x "]},"objectclass":{"name":"objectClass","values":["person"]}}}}
+V 3 {"seq":3,"at_ms":3,"actor":"cn=admin","dn":"uid=a,dc=x","kind":"modified","entry":{"dn":"uid=a,dc=x","attrs":{"mail":{"name":"mail","values":["ärger"]},"objectclass":{"name":"objectClass","values":["person"]}}}}
+V 4 {"seq":4,"at_ms":4,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"added","entry":null}
+V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","entry":null}
+"#;
+
+    #[test]
+    fn stored_bytes_are_unchanged_by_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("g.redb")).unwrap();
+        let ev =
+            |dn: &str, kind, at, mail: Option<&str>| s.commit(pending(dn, kind, at, mail)).unwrap();
+        ev("uid=a,dc=x", EventKind::Added, 1, Some("Ärger 1000"));
+        ev("uid=b,dc=x", EventKind::Added, 2, Some(" 01000  x "));
+        ev("uid=a,dc=x", EventKind::Modified, 3, Some("ärger"));
+        ev("uid=c,dc=x", EventKind::Added, 4, None);
+        ev("uid=c,dc=x", EventKind::Deleted, 5, None);
+        let got = stored_bytes(&s);
+        assert_eq!(got, STORED_GOLDEN);
+    }
+
+    fn put(s: &RedbStore, at: u64, dn: &str, attrs: &[(&str, &[&str])]) {
+        let mut e = Entry::new(dn);
+        for (a, vs) in attrs {
+            e = e.with(a, vs);
+        }
+        s.commit(PendingEvent {
+            at_ms: at,
+            actor: "cn=admin".into(),
+            dn: dn.into(),
+            kind: EventKind::Added,
+            entry: Some(e),
+            from: None,
+        })
+        .unwrap();
+    }
+
+    const DNS: &[&str] = &[
+        "uid=alice,dc=x",
+        "uid=bob,dc=x",
+        "uid=carol,dc=x",
+        "uid=dave,dc=x",
+    ];
+
+    fn populate(s: &RedbStore) {
+        put(
+            s,
+            1,
+            DNS[0],
+            &[
+                ("uid", &["alice"]),
+                ("cn", &["John Smith"]),
+                ("uidNumber", &[" 01000"]),
+                ("member", &["cn=a,o=x"]),
+                ("objectClass", &["person"]),
+            ],
+        );
+        put(
+            s,
+            2,
+            DNS[1],
+            &[
+                ("uid", &["bob"]),
+                ("cn", &["Johnny"]),
+                ("uidNumber", &["1000"]),
+                ("mail", &["Ärger"]),
+                ("objectClass", &["person"]),
+            ],
+        );
+        put(
+            s,
+            3,
+            DNS[2],
+            &[
+                ("uid", &["carol"]),
+                ("cn", &["ΟΔΟΣΑ"]),
+                ("uidNumber", &["10"]),
+                ("uniqueMember", &["cn=a,o=x#'0101'B"]),
+                ("member", &["CN=A, O=X"]),
+                ("objectClass", &["person"]),
+            ],
+        );
+        put(
+            s,
+            4,
+            DNS[3],
+            &[
+                ("uid", &["dave"]),
+                ("cn", &["a b"]),
+                ("uniqueMember", &["not a dn"]),
+                ("objectClass", &["person"]),
+            ],
+        );
+        put(
+            s,
+            5,
+            "cn=group,dc=x",
+            &[
+                ("cn", &["group"]),
+                ("member", &["cn=a+sn=b,o=x"]),
+                ("objectClass", &["groupOfNames"]),
+            ],
+        );
+    }
+
+    const FILTERS: &[&str] = &[
+        "(uid=alice)",
+        "(cn=john *)",
+        "(cn=john*)",
+        "(cn=*smith )",
+        "(cn= john*)",
+        "(cn=*n s*)",
+        "(cn=a * b)",
+        "(cn=ο*)",
+        "(cn=ΟΔΟΣ*)",
+        "(cn=*ΟΔΟΣΑ)",
+        "(uidNumber=1000)",
+        "(uidNumber=+1000)",
+        "(uidNumber=10*)",
+        "(uidNumber>=10)",
+        "(uidNumber<=1000)",
+        "(member=CN=A,O=X)",
+        "(member=cn=a,o=x)",
+        "(member=CN=A*)",
+        "(member=sn=b+cn=a,o=x)",
+        "(uniqueMember=*)",
+        "(uniqueMember=cn=a,o=x#'0101'B)",
+        "(uniqueMember=cn=a,o=x)",
+        "(uniqueMember=not a dn)",
+        "(mail=ärger)",
+        "(mail=*)",
+        "(cn=*)",
+        "(&(objectClass=person)(uidNumber=1000))",
+        "(|(uid=alice)(!(uidNumber=abc)))",
+        "(|(uid=alice)(uidNumber=1000))",
+        "(!(uid=alice))",
+        "(&(cn=*)(|(uid=bob)(member=cn=a,o=x)))",
+        "(!(uidNumber>=abc))",
+        "(&(uid=alice)(!(uidNumber=abc)))",
+    ];
+
+    fn planned(s: &RedbStore, f: &Filter) -> Option<BTreeSet<String>> {
+        let tx = s.db.begin_read().unwrap();
+        let idx = tx.open_table(INDEX).unwrap();
+        s.plan(&idx, f).unwrap()
+    }
+
+    /// The index may return more than a scan finds, never fewer (core ports.rs).
+    fn assert_index_never_misses(s: &RedbStore) {
+        let mut used = 0;
+        for text in FILTERS {
+            let f = talaan_core::domain::filter::parse(text).unwrap();
+            let Some(cands) = planned(s, &f) else {
+                continue;
+            };
+            used += 1;
+            for d in DNS.iter().chain(["cn=group,dc=x"].iter()) {
+                let e = s.get(d).unwrap().unwrap();
+                if f.matches(&e) {
+                    assert!(cands.contains(*d), "{text} misses {d}");
+                }
+            }
+        }
+        assert!(used >= 12, "the index was used for only {used} filters");
+    }
+
+    #[test]
+    fn index_never_misses_a_scan_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("p.redb")).unwrap();
+        populate(&s);
+        assert_index_never_misses(&s);
+        // Undefined inside And and Or: the plan may not drop a DN the filter matches.
+        let f = talaan_core::domain::filter::parse("(|(uid=alice)(!(uidNumber=abc)))").unwrap();
+        assert!(!f.matches(&s.get(DNS[1]).unwrap().unwrap()));
+    }
+
+    fn dump_text(s: &RedbStore) -> String {
+        let tx = s.db.begin_read().unwrap();
+        let mut out = String::new();
+        for r in tx.open_table(TREE).unwrap().iter().unwrap() {
+            let (k, v) = r.unwrap();
+            out += &format!("T {} {}\n", k.value(), v.value());
+        }
+        for r in tx.open_table(INDEX).unwrap().iter().unwrap() {
+            out += &format!("I {}\n", r.unwrap().0.value());
+        }
+        for r in tx.open_table(HINDEX).unwrap().iter().unwrap() {
+            out += &format!("H {}\n", r.unwrap().0.value());
+        }
+        for r in tx.open_table(DN_EVENTS).unwrap().iter().unwrap() {
+            out += &format!("D {}\n", r.unwrap().0.value());
+        }
+        out
+    }
+
+    /// The streamed rebuild writes the same tree, indexes and history as the writes did.
+    #[test]
+    fn streamed_rebuild_equals_incremental_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        {
+            let tx = s.db.begin_write().unwrap();
+            tx.open_table(META)
+                .unwrap()
+                .insert("signature", "stale")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(dump_text(&s), written);
+        assert_index_never_misses(&s);
+    }
+
+    /// A rebuild that never commits leaves the old signature, so the next open rebuilds again.
+    #[test]
+    fn interrupted_rebuild_is_redone_on_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        {
+            let tx = s.db.begin_write().unwrap();
+            tx.open_table(META)
+                .unwrap()
+                .insert("signature", "stale")
+                .unwrap();
+            tx.commit().unwrap();
+            let tx = s.db.begin_write().unwrap();
+            s.rebuild(&tx).unwrap();
+            drop(tx); // never committed: the process "died" here
+        }
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(dump_text(&s), written);
+        assert_index_never_misses(&s);
+    }
+
+    fn set_signature(s: &RedbStore, v: &str) {
+        let tx = s.db.begin_write().unwrap();
+        tx.open_table(META).unwrap().insert("signature", v).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn signature(s: &RedbStore) -> String {
+        let tx = s.db.begin_read().unwrap();
+        let meta = tx.open_table(META).unwrap();
+        meta.get("signature").unwrap().unwrap().value().to_string()
+    }
+
+    /// Time-travel parity (design 3.2): at every past sequence, the history index keeps every DN
+    /// that a scan of that moment matches.
+    #[test]
+    fn history_candidates_keep_every_scan_match_at_past_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        populate(&s);
+        // Values that changed and went away, so the history holds old keys as well as new ones.
+        let alice = Entry::new(DNS[0])
+            .with("uid", &["alice"])
+            .with("cn", &["Jon Smith"])
+            .with("uidNumber", &["1000"]);
+        s.commit(PendingEvent {
+            at_ms: 50_000,
+            actor: "cn=admin".into(),
+            dn: DNS[0].into(),
+            kind: EventKind::Modified,
+            entry: Some(alice),
+            from: None,
+        })
+        .unwrap();
+        s.commit(PendingEvent {
+            at_ms: 60_000,
+            actor: "cn=admin".into(),
+            dn: DNS[1].into(),
+            kind: EventKind::Deleted,
+            entry: None,
+            from: None,
+        })
+        .unwrap();
+        let mut used = 0;
+        for seq in 1..=s.head().unwrap() {
+            let at_seq = s.entries_at(seq).unwrap();
+            for text in FILTERS {
+                let f = talaan_core::domain::filter::parse(text).unwrap();
+                let got: BTreeSet<String> = s
+                    .candidates_at(seq, "dc=x", Scope::Sub, &f)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.dn)
+                    .collect();
+                for e in at_seq.iter().filter(|e| f.matches(e)) {
+                    assert!(got.contains(&e.dn), "{text} at seq {seq} misses {}", e.dn);
+                }
+                let tx = s.db.begin_read().unwrap();
+                let hindex = tx.open_table(HINDEX).unwrap();
+                used += usize::from(s.plan_at(&hindex, &f, Some(seq)).unwrap().is_some());
+            }
+        }
+        assert!(used > 0, "the history index was never used");
+    }
+
+    /// A LAYOUT 3 binary rebuilds a LAYOUT 4 file with the old code, which is not in this tree. This
+    /// checks the half that is here: a stored signature from the old layout is not trusted, the
+    /// index is rebuilt, and the answers are the same. The timing and memory of the old code are in
+    /// the CHANGELOG upgrade note.
+    #[test]
+    fn a_layout3_signature_forces_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("down.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        set_signature(&s, &format!("3:{}", s.indexed.join(",")));
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert!(signature(&s).starts_with("4:"), "{}", signature(&s));
+        assert_eq!(dump_text(&s), written);
+        assert_index_never_misses(&s);
+    }
+
+    /// A rule-table change with the same LAYOUT rebuilds: a stored fingerprint that differs is stale.
+    /// The fingerprint written here is all zeros, a fake value: this checks that a mismatch rebuilds,
+    /// not that a real core rule change is detected.
+    #[test]
+    fn a_rule_table_change_forces_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.redb");
+        let s = RedbStore::open(&path).unwrap();
+        populate(&s);
+        let written = dump_text(&s);
+        let current = signature(&s);
+        assert_eq!(
+            current,
+            format!(
+                "4:{}:{}",
+                rules_fingerprint(&s.indexed),
+                s.indexed.join(",")
+            )
+        );
+        set_signature(&s, &format!("4:0000000000000000:{}", s.indexed.join(",")));
+        drop(s);
+        let s = RedbStore::open(&path).unwrap();
+        assert_eq!(signature(&s), current);
+        assert_eq!(dump_text(&s), written);
+    }
+
+    /// Secret attributes are never indexed: their index keys would be the stored secret, and an
+    /// index can show which entries hold a value (design 2.5).
+    #[test]
+    fn secret_attributes_cannot_be_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.redb");
+        assert!(RedbStore::open_with(&path, &["uid", "cn"]).is_ok());
+        for bad in [
+            "userPassword",
+            "USERPASSWORD",
+            "userPassword;x",
+            "2.5.4.35",
+            "OID.userPassword",
+        ] {
+            let err = RedbStore::open_with(&dir.path().join("bad.redb"), &["uid", bad]);
+            assert!(err.is_err(), "{bad} was accepted");
+        }
+    }
+
+    /// Memory and time of the index rebuild at 50 000 entries. `TALAAN_BENCH_STEP=make` writes
+    /// `rebuild.redb` under TALAAN_BENCH_DIR with this tree's layout; `open` writes a stale
+    /// signature and reopens, which runs the rebuild. Measure the test binary with
+    /// `/usr/bin/time -f %M` (see the CHANGELOG upgrade note).
+    #[test]
+    #[ignore]
+    fn rebuild_memory_bench() {
+        let root = std::env::var_os("TALAAN_BENCH_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set TALAAN_BENCH_DIR");
+        let path = root.join("rebuild.redb");
+        match std::env::var("TALAAN_BENCH_STEP").unwrap().as_str() {
+            "make" => {
+                let s = RedbStore::open(&path).unwrap();
+                let mut batch = Vec::new();
+                for i in 0..50_000u64 {
+                    let dn = format!("uid=u{i},ou=people,dc=x");
+                    let uid = format!("u{i}");
+                    let cn = format!("User {}", i % 5_000);
+                    let num = i.to_string();
+                    let mail = format!("u{}@x", i % 997);
+                    let e = Entry::new(&dn)
+                        .with("objectClass", &["inetOrgPerson"])
+                        .with("uid", &[uid.as_str()])
+                        .with("cn", &[cn.as_str()])
+                        .with("sn", &["Bench"])
+                        .with("mail", &[mail.as_str()])
+                        .with("uidNumber", &[num.as_str()]);
+                    batch.push(PendingEvent {
+                        at_ms: i,
+                        actor: "cn=admin".into(),
+                        dn,
+                        kind: EventKind::Added,
+                        entry: Some(e),
+                        from: None,
+                    });
+                    if batch.len() == 1_000 {
+                        s.commit_batch(std::mem::take(&mut batch)).unwrap();
+                    }
+                }
+                s.commit_batch(batch).unwrap();
+            }
+            "open" => {
+                {
+                    let db = redb::Database::create(&path).unwrap();
+                    let tx = db.begin_write().unwrap();
+                    tx.open_table(META)
+                        .unwrap()
+                        .insert("signature", "stale")
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+                let t = std::time::Instant::now();
+                let s = RedbStore::open(&path).unwrap();
+                println!("rebuild_ms {}", t.elapsed().as_millis());
+                drop(s);
+            }
+            other => panic!("unknown TALAAN_BENCH_STEP {other}"),
+        }
     }
 }
