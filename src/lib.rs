@@ -16,6 +16,7 @@ use redb::{
 };
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Instant;
 use talaan_core::domain::{
     dn::{self, Scope},
     event::replay,
@@ -103,6 +104,14 @@ pub struct RedbStore {
 
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
+}
+
+/// A replay checks its deadline this often (in log rows or DNs), so the clock costs little.
+const DEADLINE_EVERY: usize = 256;
+
+/// Whether a replay with this deadline has run out of time.
+fn past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() > d)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, StoreError> {
@@ -664,6 +673,108 @@ impl RedbStore {
             .map(|v| decode(v.value()))
             .transpose()
     }
+    /// `candidates_at`, cut short (`Ok(None)`) once `deadline` has passed; checked as it replays.
+    fn candidates_at_inner(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.check_not_compacted(seq)?;
+        if past(deadline) {
+            return Ok(None);
+        }
+        let tx = self.db.begin_read().map_err(err)?;
+        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+        let events = tx.open_table(EVENTS).map_err(err)?;
+        if scope == Scope::Base {
+            return Ok(Some(
+                self.state_at(&dn_events, &events, base, seq)?
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        let hindex = tx.open_table(HINDEX).map_err(err)?;
+        match self.plan_at(&hindex, filter, Some(seq))? {
+            Some(dns) => {
+                let mut out = Vec::new();
+                for (i, d) in dns
+                    .iter()
+                    .filter(|d| dn::in_scope(d, base, scope))
+                    .enumerate()
+                {
+                    if i % DEADLINE_EVERY == DEADLINE_EVERY - 1 && past(deadline) {
+                        return Ok(None);
+                    }
+                    out.extend(self.state_at(&dn_events, &events, d, seq)?);
+                }
+                Ok(Some(out))
+            }
+            None => {
+                drop((dn_events, events, hindex, tx));
+                Ok(self.entries_at_inner(seq, deadline)?.map(|all| {
+                    all.into_iter()
+                        .filter(|e| {
+                            dn::normalize(&e.dn).is_ok_and(|d| dn::in_scope(&d, base, scope))
+                        })
+                        .collect()
+                }))
+            }
+        }
+    }
+
+    /// `entries_at`, cut short (`Ok(None)`) once `deadline` has passed; checked as it replays.
+    fn entries_at_inner(
+        &self,
+        seq: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.check_not_compacted(seq)?;
+        if past(deadline) {
+            return Ok(None);
+        }
+        // For each DN, its last event at or before `seq` decides whether and how it existed.
+        let tx = self.db.begin_read().map_err(err)?;
+        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
+        let events = tx.open_table(EVENTS).map_err(err)?;
+        let mut out = Vec::new();
+        let mut current: Option<(String, u64)> = None;
+        let flush = |cur: Option<(String, u64)>, out: &mut Vec<Entry>| -> Result<(), StoreError> {
+            if let Some((d, s)) = cur
+                && let Some(ev) = self.event(&events, s)?
+                && ev.dn == d
+                && let Some(e) = ev.entry
+            {
+                out.push(e);
+            }
+            Ok(())
+        };
+        let mut rows = 0usize;
+        for r in dn_events.iter().map_err(err)? {
+            rows += 1;
+            if rows.is_multiple_of(DEADLINE_EVERY) && past(deadline) {
+                return Ok(None);
+            }
+            let (k, _) = r.map_err(err)?;
+            let (d, s) = k
+                .value()
+                .rsplit_once('\0')
+                .ok_or_else(|| err("bad dn_events key"))?;
+            let s: u64 = s.parse().map_err(err)?;
+            if current.as_ref().is_some_and(|(cd, _)| cd != d) {
+                flush(current.take(), &mut out)?;
+            }
+            if s <= seq {
+                current = Some((d.to_string(), s));
+            } else if current.as_ref().is_none_or(|(cd, _)| cd != d) {
+                current = None;
+            }
+        }
+        flush(current, &mut out)?;
+        Ok(Some(out))
+    }
 }
 
 impl EntryStore for RedbStore {
@@ -885,72 +996,32 @@ impl EntryStore for RedbStore {
         scope: Scope,
         filter: &Filter,
     ) -> Result<Vec<Entry>, StoreError> {
-        self.check_not_compacted(seq)?;
-        let tx = self.db.begin_read().map_err(err)?;
-        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
-        let events = tx.open_table(EVENTS).map_err(err)?;
-        if scope == Scope::Base {
-            return Ok(self
-                .state_at(&dn_events, &events, base, seq)?
-                .into_iter()
-                .collect());
-        }
-        let hindex = tx.open_table(HINDEX).map_err(err)?;
-        match self.plan_at(&hindex, filter, Some(seq))? {
-            Some(dns) => {
-                let mut out = Vec::new();
-                for d in dns.iter().filter(|d| dn::in_scope(d, base, scope)) {
-                    out.extend(self.state_at(&dn_events, &events, d, seq)?);
-                }
-                Ok(out)
-            }
-            None => {
-                drop((dn_events, events, hindex, tx));
-                Ok(self
-                    .entries_at(seq)?
-                    .into_iter()
-                    .filter(|e| dn::normalize(&e.dn).is_ok_and(|d| dn::in_scope(&d, base, scope)))
-                    .collect())
-            }
-        }
+        self.candidates_at_inner(seq, base, scope, filter, None)?
+            .ok_or_else(|| err("replay cut short without a deadline"))
+    }
+
+    fn candidates_at_until(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.candidates_at_inner(seq, base, scope, filter, deadline)
     }
 
     fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError> {
-        self.check_not_compacted(seq)?;
-        // For each DN, its last event at or before `seq` decides whether and how it existed.
-        let tx = self.db.begin_read().map_err(err)?;
-        let dn_events = tx.open_table(DN_EVENTS).map_err(err)?;
-        let events = tx.open_table(EVENTS).map_err(err)?;
-        let mut out = Vec::new();
-        let mut current: Option<(String, u64)> = None;
-        let flush = |cur: Option<(String, u64)>, out: &mut Vec<Entry>| -> Result<(), StoreError> {
-            if let Some((d, s)) = cur
-                && let Some(ev) = self.event(&events, s)?
-                && ev.dn == d
-                && let Some(e) = ev.entry
-            {
-                out.push(e);
-            }
-            Ok(())
-        };
-        for r in dn_events.iter().map_err(err)? {
-            let (k, _) = r.map_err(err)?;
-            let (d, s) = k
-                .value()
-                .rsplit_once('\0')
-                .ok_or_else(|| err("bad dn_events key"))?;
-            let s: u64 = s.parse().map_err(err)?;
-            if current.as_ref().is_some_and(|(cd, _)| cd != d) {
-                flush(current.take(), &mut out)?;
-            }
-            if s <= seq {
-                current = Some((d.to_string(), s));
-            } else if current.as_ref().is_none_or(|(cd, _)| cd != d) {
-                current = None;
-            }
-        }
-        flush(current, &mut out)?;
-        Ok(out)
+        self.entries_at_inner(seq, None)?
+            .ok_or_else(|| err("replay cut short without a deadline"))
+    }
+
+    fn entries_at_until(
+        &self,
+        seq: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        self.entries_at_inner(seq, deadline)
     }
 
     fn history(&self, target: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
@@ -1192,6 +1263,58 @@ mod tests {
         batch(&b, log).unwrap();
         assert_eq!(b.head().unwrap(), a.head().unwrap());
         assert_same("imported copy", &a, &b, 0);
+    }
+
+    /// An as-of replay gives up once its deadline has passed, and runs to the end without one.
+    #[test]
+    fn an_as_of_replay_gives_up_at_its_deadline() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let s = RedbStore::open(&dir.path().join("t.redb")).unwrap();
+        for i in 0..600u64 {
+            s.commit(pending(
+                &format!("uid=u{i},dc=x"),
+                EventKind::Added,
+                10 + i,
+                Some("m"),
+            ))
+            .unwrap();
+        }
+        let head = s.head().unwrap();
+        let passed = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(
+            EntryStore::entries_at_until(&s, head, Some(passed))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            EntryStore::candidates_at_until(
+                &s,
+                head,
+                "dc=x",
+                Scope::Sub,
+                &Filter::Undefined,
+                Some(passed)
+            )
+            .unwrap()
+            .is_none()
+        );
+        let ahead = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            EntryStore::entries_at_until(&s, head, ahead)
+                .unwrap()
+                .unwrap(),
+            s.entries_at(head).unwrap()
+        );
+        assert_eq!(
+            EntryStore::candidates_at_until(&s, head, "dc=x", Scope::Sub, &Filter::Undefined, None)
+                .unwrap()
+                .unwrap(),
+            s.candidates_at(head, "dc=x", Scope::Sub, &Filter::Undefined)
+                .unwrap()
+        );
+        assert_eq!(s.entries_at(head).unwrap().len(), 600);
     }
 
     /// A replica records its primary's compaction boundary: from then on its own store refuses
