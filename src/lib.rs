@@ -2285,7 +2285,7 @@ mod tests {
     }
 
     /// The stored bytes (ENTRIES and EVENTS) for a fixed history, captured before the matching
-    /// change: matching changes index keys, never what is stored (design 3.3).
+    /// change: matching changes index keys, never what is stored.
     fn stored_bytes(s: &RedbStore) -> String {
         let tx = s.db.begin_read().unwrap();
         let mut out = String::new();
@@ -2558,7 +2558,7 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
         meta.get("signature").unwrap().unwrap().value().to_string()
     }
 
-    /// Time-travel parity (design 3.2): at every past sequence, the history index keeps every DN
+    /// Time-travel parity: at every past sequence, the history index keeps every DN
     /// that a scan of that moment matches.
     #[test]
     fn history_candidates_keep_every_scan_match_at_past_sequences() {
@@ -2660,7 +2660,7 @@ V 5 {"seq":5,"at_ms":5,"actor":"cn=admin","dn":"uid=c,dc=x","kind":"deleted","en
     }
 
     /// Secret attributes are never indexed: their index keys would be the stored secret, and an
-    /// index can show which entries hold a value (design 2.5).
+    /// index can show which entries hold a value.
     #[test]
     fn secret_attributes_cannot_be_indexed() {
         let dir = tempfile::tempdir().unwrap();
